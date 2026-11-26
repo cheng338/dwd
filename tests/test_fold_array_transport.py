@@ -1617,7 +1617,8 @@ def test_worker_dispatch_table_checks_final_batch_policy(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("policy", ["unset", "empty", "c-slot", "shadow", "lookup-key", "lookup-error",
-                                    "reducer-key", "none", "hash-key-unset", "hash-key-explicit"])
+                                    "reducer-key", "none", "hash-key-unset", "hash-key-explicit",
+                                    "hash-key-subclass"])
 def test_worker_dispatch_table_matches_native_fallback(worker_pickler, monkeypatch, policy):
     visits = []
 
@@ -1654,7 +1655,7 @@ def test_worker_dispatch_table_matches_native_fallback(worker_pickler, monkeypat
                 slot.__delete__(self)
             elif policy in ("empty", "hash-key-explicit"):
                 slot.__set__(self, {})
-            elif policy in ("lookup-key", "lookup-error"):
+            elif policy in ("lookup-key", "lookup-error", "hash-key-subclass"):
                 slot.__set__(self, Table())
             elif policy == "none":
                 slot.__set__(self, None)
@@ -1689,7 +1690,7 @@ def test_worker_dispatch_table_matches_native_fallback(worker_pickler, monkeypat
     assert results[0] == results[1]
     if policy == "hash-key-unset":
         assert results[0][0] == (KeyError, ("hash failed",))
-    elif policy == "hash-key-explicit":
+    elif policy == "hash-key-subclass":
         assert results[0][0] == ["instance"]
 
 

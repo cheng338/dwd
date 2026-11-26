@@ -452,13 +452,14 @@ def test_unhashable_decimal_class_in_paired_accuracy():
 
     rows = [Amount(int(n)) for n in NUMBERS]
     rows[2] = PassiveStr("1")
-    target, calls = iterated(rows)
-    projected = np.asarray(target)
-    assert projected.dtype == object and all(a is b for a, b in zip(projected, rows))
-    assert calls == ["iter"]
-    calls.clear()
     model = KernMD().fit(X, STRINGS)
+    projected = check_label_projection(
+        rows, Amount, lambda target: model.score(X, target, sample_weight=WEIGHTS))
+    if projected is None:
+        return
+    assert projected.dtype == object and all(a is b for a, b in zip(projected, rows))
     assert sum(w for w, a, b in zip(WEIGHTS, rows, model.predict(X)) if a == b) == 5
+    target, calls = iterated(rows)
     assert model.score(X, target, sample_weight=WEIGHTS) == 5 / sum(WEIGHTS)
     assert calls == ["iter"]
 
@@ -518,13 +519,13 @@ def check_fit_against_object_rows(rows, target):
         assert list(actual) == list(expected)
 
 
-def check_byte_projection(rows, byte_type, *operations):
+def check_label_projection(rows, label_type, *operations):
     reference, reads = iterated(rows)
     try:
         projected = np.asarray(reference)
         projected.tolist()  # Some conversion errors surface on first access.
     except (TypeError, SystemError) as native:
-        assert byte_type is UnhashableBytes
+        assert isinstance(label_type, UnhashableClass)
         assert reads == ["iter"]
         cause = native.__cause__
         reason = cause if cause is not None else native
@@ -551,7 +552,7 @@ def test_byte_label_with_integer_rows_fits_original_classes(byte_type):
     # Put the passive byte first so coercion changes the fitted class type.
     # Keep the unhashable byte after an integer to exercise NumPy's refusal.
     rows[0 if byte_type is PassiveBytes else 2] = byte_type(b"1")
-    projected = check_byte_projection(rows, byte_type, lambda target: KernMD().fit(X, target))
+    projected = check_label_projection(rows, byte_type, lambda target: KernMD().fit(X, target))
     if projected is None:
         return
     assert projected.dtype.kind in "iu" and list(projected) == list(NUMBERS)
@@ -569,7 +570,7 @@ def test_byte_label_with_integer_rows_fits_original_classes(byte_type):
 def test_byte_membership_uses_fitted_integer_operands(byte_type, train, matched):
     rows = mixed_rows(byte_type(b"1"))
     model = KernMD().fit(X, train)
-    projected = check_byte_projection(
+    projected = check_label_projection(
         rows, byte_type, lambda target: model.score(X, target, sample_weight=WEIGHTS),
         lambda target: monitored_scores(train, target))
     if projected is None:
@@ -596,31 +597,22 @@ def test_byte_membership_uses_fitted_integer_operands(byte_type, train, matched)
 def test_singleton_byte_rows_keep_distinct_original_classes(wrap):
     rows = [UnhashableBytes(b"1"), UnhashableBytes(b"01")] * 3
     assert rows[0] != rows[1] and rows[1] != rows[0]
-    target, calls = iterated([wrap(label) for label in rows])
-    try:
-        projected = np.asarray(target)
-        projected_rows = projected.tolist()
-    except (TypeError, SystemError) as error:
-        # NumPy can reject the namedtuple row during its own conversion.
-        cause = error.__cause__ or error
-        assert wrap is LabelRow and isinstance(cause, TypeError) and "unhashable type" in str(cause)
-        assert calls == ["iter"]
-        calls.clear()
-        with pytest.raises(type(error)) as selected:
-            KernMD().fit(X, target)
-        selected_cause = selected.value.__cause__ or selected.value
-        assert type(selected_cause) is type(cause) and selected_cause.args == cause.args
-        assert calls == ["iter"]
+    wrapped = [wrap(label) for label in rows]
+    train = [b"1", b"01"] * 3
+    projected = check_label_projection(
+        wrapped, UnhashableBytes, lambda target: KernMD().fit(X, target),
+        lambda target: monitored_scores(train, target))
+    if projected is None:
         return
 
-    assert projected_rows == [[1]] * len(X) and calls == ["iter"]
+    assert projected.tolist() == [[1]] * len(X)
     with pytest.raises(ValueError, match="exactly two classes"):
         KernMD().fit(X, projected.reshape(-1))
-    calls.clear()
+    target, calls = iterated(wrapped)
     check_fit_against_object_rows(rows, target)
     assert calls == ["iter"]
     calls.clear()
-    assert monitored_scores([b"1", b"01"] * 3, target) == [1., 1.]
+    assert monitored_scores(train, target) == [1., 1.]
     assert calls == ["iter"]
 
 

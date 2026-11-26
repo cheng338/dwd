@@ -19,7 +19,7 @@ from mmap import mmap
 from numbers import Integral
 from os import urandom
 from pickle import HIGHEST_PROTOCOL, Pickler, PicklingError, Unpickler, UnpicklingError, dumps, loads
-from sys import modules
+from sys import implementation, modules, version_info
 from threading import Lock
 from types import CodeType, FunctionType, MethodType
 from weakref import WeakValueDictionary, ref
@@ -3124,6 +3124,7 @@ class _PayloadPickleState(_WorkerPickleState):
 _PERSISTENT_ID = Pickler.persistent_id
 _LIVE_PERSISTENT_ID = isdatadescriptor(_PERSISTENT_ID)
 _WorkerArrayPolicy = namedtuple('_WorkerArrayPolicy', 'native wrappers bindings')
+_PICKLER_EXACT_DICT_LOOKUP = implementation.name == 'cpython' and version_info >= (3, 13)
 
 
 def _empty_persistent_id(value):
@@ -3144,6 +3145,10 @@ def _registered_reducer(pickler, kind, missing):
         # The C pickler's default dict lookup propagates hash/equality
         # failures, even a KeyError. Only an absent entry is a miss.
         return registered_reducers.get(kind, missing)
+    if _PICKLER_EXACT_DICT_LOOKUP and type(table) is dict:
+        # CPython 3.13+ also distinguishes a missing key from a failing hash
+        # for an explicit plain dict. Other mappings use subscription below.
+        return table.get(kind, missing)
     try:
         return table[kind]
     except KeyError:
