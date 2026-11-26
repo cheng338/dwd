@@ -33,6 +33,35 @@ def _seed(value):
     return number
 
 
+def _report_stationarity(result, cv_only):
+    summary = result['work_summary']
+    aggregate = result.get('agg_results', {})
+    for i, row in enumerate(aggregate.get('stationarity', ())):
+        status = ' (selected)' if aggregate['selected'][i] else ' (tied best)' if aggregate['tied_best'][i] else ''
+        reasons = ', '.join(f'{reason}={n}' for reason, n in sorted(row['termination_reasons'].items()))
+        print(f"Candidate {i}{status} {aggregate['params'][i]} | CV accuracy "
+              f"{aggregate['mean_test_score'][i]:.6%} | stationarity met {row['met']}, "
+              f"missed {row['missed']}, unknown {row['unknown']} | stops {reasons}")
+    counts = summary.get('selected_fold_stationarity')
+    if counts is None:
+        print('Selected candidate CV stationarity is unknown.')
+    else:
+        print(f"The selected candidate met the stationarity target in {counts['met']}/{summary['fold_count']} "
+              f"CV folds (missed {counts['missed']}, unknown {counts['unknown']}).")
+    if cv_only:
+        print('Full-training refit skipped (--cv-only).')
+        return
+    diagnostics = summary.get('final_refit', {}).get('diagnostics') or {}
+    flag = diagnostics.get('converged') if diagnostics.get('stationarity_checked') is True else None
+    reason = diagnostics.get('termination_reason')
+    stop = f' (stop reason {reason})' if reason else ''
+    if flag is None:
+        print(f'Final refit stationarity is unknown{stop}.')
+    else:
+        status = 'met' if flag else 'missed'
+        print(f'Final refit {status} the stationarity target{stop}.')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True,
@@ -54,7 +83,12 @@ def main(argv=None):
                              'requires --cv-memory-budget-mib. These allowances only cap worker count.')
     parser.add_argument('--final-native-threads', type=_positive_int, choices=(1,), default=1,
                         help='Timed final scaling and fitting use one native thread.')
-    parser.add_argument('--max-iter', type=_positive_int, default=100)
+    parser.add_argument('--stopping', choices=('objective', 'optimality', 'fixed'), default='objective',
+                        help='Stopping rule for every CV fit and the final refit (default: objective).')
+    parser.add_argument('--max-iter', type=_positive_int, default=100,
+                        help='Maximum MM updates per solver attempt (default: 100).')
+    parser.add_argument('--tol', type=_positive_float, default=1e-6,
+                        help='Stationarity tolerance for convergence checks (default: 1e-6).')
     parser.add_argument('--scale', action='store_true', help='Fit StandardScaler within each training fold.')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--cv-only', action='store_true', help='Skip the fresh full-training refit.')
@@ -77,7 +111,8 @@ def main(argv=None):
                 X, y = source['X'], source['y']
     except (KeyError, OSError, ValueError, EOFError, BadZipFile, zlib.error) as error:
         parser.error('Could not read training arrays X and y: ' + str(error))
-    model = KernGDWD(kernel='rbf', random_state=args.seed, max_iter=args.max_iter)
+    model = KernGDWD(kernel='rbf', random_state=args.seed, max_iter=args.max_iter,
+                     stopping=args.stopping, tol=args.tol)
     result = run_resumable_cv(
         model, X, y,
         {'lambd': args.lambd, 'kernel_kws': [{'gamma': gamma} for gamma in args.gamma]},
@@ -87,6 +122,9 @@ def main(argv=None):
         cv_memory_budget_mib=args.cv_memory_budget_mib, cv_worker_memory_mib=args.cv_worker_memory_mib)
     print(format_grid_report(result['finite_grid_report']))
     print('Selected parameters:', result['best_params'])
+    print(f'Solver settings for CV and refit: stopping={model.stopping}, max_iter={model.max_iter}, '
+          f'obj_tol={model.obj_tol:g}, tol={model.tol:g}.')
+    _report_stationarity(result, args.cv_only)
     print('Work summary:', result['work_summary'])
     print('Results saved in:', args.run_dir.absolute())
     return result

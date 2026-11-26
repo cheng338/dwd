@@ -34,8 +34,36 @@ The defaults are five folds, seed 42, one fold worker, one native thread per
 detected numerical-library pool, and no scaling. The CLI
 uses shuffled stratified folds; `--seed` controls both their construction and
 the estimator seed.
-`--max-iter` defaults to the estimator's 100-update cap; other solver defaults
-remain those of `KernGDWD`. Pass `--cv-only` to select parameters without a final
+`--stopping` defaults to `objective`, which checks successive objective changes.
+To check stationarity during each fit, for example, add
+`--stopping optimality --tol 1e-6 --max-iter 2000`. The tolerance defaults to
+`1e-6` and the update cap to 100 per solver attempt. Use `--stopping fixed`
+to request a fixed update budget. The same settings apply to each CV candidate
+and the full-training refit. Under objective stopping, `obj_tol` (default
+`1e-5`) governs the change in objective that can stop the solver. `tol`
+governs the reported stationarity assessment of the returned iterate.
+
+For every candidate, the command prints its equal-fold accuracy, exact tie
+or selection status, how many fold fits met or missed their stationarity
+target, how many had no assessment, and counts of the reported stop
+reasons. Each completed fold counts once, including a fold read from its
+receipt on resume. An objective-change stop or an iteration-cap stop can
+both leave the stationarity target unmet. Use the recorded termination
+reason to distinguish them. The full-training refit has a separate stop
+reason and stationarity assessment. A fitting error aborts the search.
+
+In `cv-results.json` and the Python return value, look up the candidate's
+index in `agg_results['params']`. The same index in `mean_test_score`,
+`stationarity`, `solver_settings`, `selected`, and `tied_best` gives
+its score, counts, effective stopping controls and relationship to the
+best score. `tied_best` includes the selected candidate. Each entry in
+`all_cv_results` contains that fold's exact counts and per-candidate
+`diagnostics`, including the returned stationarity residual when available.
+The selected fold counts are also in `work-summary.json` under
+`selected_fold_stationarity`. Use that file's executed and replayed counts
+to see how much CV work the current invocation performed.
+
+Pass `--cv-only` to select parameters without a final
 fit. Without it, the selected model is fitted afresh on all supplied training
 rows, including when every CV evaluation was loaded from a checkpoint.
 

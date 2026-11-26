@@ -36,7 +36,7 @@ from dwd._validation import (_comparison_labels, _label_source_and_target, _pand
                              _reject_nat_training_labels,
                              _validate_prepared_X_y)
 from dwd.cv import (DoL2LoD, _validate_score, _accuracy_correct, _accuracy_means,
-                    _stock_stratified_splitter)
+                    _stationarity_summary, _stock_stratified_splitter)
 from dwd.gen_kern_dwd import KernGDWD
 
 try:
@@ -934,7 +934,7 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
     return fold_index, records
 
 
-def _aggregate(records_by_fold, candidates):
+def _aggregate(records_by_fold, candidates, clf):
     all_cv_results = []
     for records in records_by_fold:
         all_cv_results.append({
@@ -943,6 +943,10 @@ def _aggregate(records_by_fold, candidates):
             'test_score': [records[c]['test_score'] for c in range(len(candidates))],
             **{name: [records[c][name] for c in range(len(candidates))]
                for name in ('train_correct', 'test_correct', 'train_count', 'test_count')},
+            'diagnostics': [
+                {name: records[c]['diagnostics'][name] for name in
+                 ('stationarity_checked', 'converged', 'termination_reason', 'stationarity_residual')}
+                for c in range(len(candidates))],
             'runtime': [records[c]['runtime'] for c in range(len(candidates))],
             'init_time': sum(records[c]['preparation_seconds']
                              for c in range(len(candidates)))})
@@ -956,6 +960,18 @@ def _aggregate(records_by_fold, candidates):
     for metric, values in accuracy_means.items():
         aggregate['mean_' + metric + '_fraction'] = [
             [value.numerator, value.denominator] for value in values]
+    means = accuracy_means['test_score']
+    best_score = max(means)
+    aggregate['tied_best'] = [mean == best_score for mean in means]
+    best_index = aggregate['tied_best'].index(True)
+    aggregate['selected'] = [i == best_index for i in range(len(candidates))]
+    aggregate['stationarity'] = [
+        _stationarity_summary(fold['diagnostics'][i] for fold in all_cv_results)
+        for i in range(len(candidates))]
+    aggregate['solver_settings'] = [
+        {key: _json_values(candidate.get(key, getattr(clf, key)))
+         for key in ('stopping', 'max_iter', 'tol', 'obj_tol')}
+        for candidate in candidates]
     for candidate_index, candidate in enumerate(candidates):
         for metric in metrics:
             values = [fold[metric][candidate_index] for fold in all_cv_results]
@@ -970,7 +986,7 @@ def _aggregate(records_by_fold, candidates):
 
 def _work_summary(records, replayed, started, refit_seconds, final_scaling_seconds,
                    refit_best, workers, refit_diagnostics, final_native_threads,
-                   final_runtime, cv_native_threads=1):
+                   final_runtime, best_index, cv_native_threads=1):
     current = {key: 0.0 for key in ('preparation', 'fit', 'score', 'scaling')}
     historical = dict(current)
     mapping = {'preparation_seconds': 'preparation', 'runtime': 'fit',
@@ -988,10 +1004,14 @@ def _work_summary(records, replayed, started, refit_seconds, final_scaling_secon
                 target[key] += record[field]
     current.update(final_refit=refit_seconds, final_scaling=final_scaling_seconds,
                    wall=perf_counter() - started)
+    selected = _stationarity_summary(fold[best_index]['diagnostics'] for fold in records)
     return {
         'schema': _SCHEMA, 'scope': 'current_invocation',
         'executed_evaluations': new_count, 'replayed_evaluations': old_count,
         'fold_count': len(records), 'candidate_count': len(records[0]),
+        'selected_fold_stationarity': {
+            'candidate_index': best_index,
+            **{status: selected[status] for status in ('met', 'missed', 'unknown')}},
         'fold_workers': workers, 'native_threads_per_worker': cv_native_threads,
         'current_seconds': current, 'historical_seconds': historical,
         'final_refit': {'performed': refit_best, 'fresh_model': refit_best,
@@ -1007,6 +1027,11 @@ def _work_summary(records, replayed, started, refit_seconds, final_scaling_secon
 
 
 def _json_values(value):
+    # KernGDWD evaluates scalar tolerances as floats. NumPy longdouble.item()
+    # can still return a NumPy scalar, which the JSON encoder cannot write.
+    # The checkpoint identity keeps the original parameter type and precision.
+    if isinstance(value, np.floating):
+        return float(value)
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, dict):
@@ -1153,9 +1178,8 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                 completed[fold_index] = records
             checkpoint.assert_current()
             _check_runtime(expected_runtime, **guard_options)
-            aggregate, all_cv_results = _aggregate(completed, candidates)
-            exact_means = _accuracy_means(all_cv_results, 'test_score', len(candidates))
-            best_index = max(range(len(candidates)), key=exact_means.__getitem__)
+            aggregate, all_cv_results = _aggregate(completed, candidates, clf)
+            best_index = aggregate['selected'].index(True)
             best_params = deepcopy(candidates[best_index])
             best_score = aggregate['mean_test_score'][best_index]
             best_clf = scaler = None
@@ -1205,7 +1229,7 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                 summary = _work_summary(completed, replayed, started, refit_seconds,
                                          final_scaling_seconds, refit_best, workers,
                                          refit_diagnostics, final_native_threads,
-                                         final_runtime, cv_native_threads=cv_native_threads)
+                                         final_runtime, best_index, cv_native_threads=cv_native_threads)
                 summary['cv_resource_plan'] = plan
             except Exception as error:
                 _warn_summary(error)
@@ -1219,6 +1243,8 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                                     'estimator_workers': 1 if refit_best else 0,
                                     'native_threads_requested': final_native_threads,
                                     'runtime': final_runtime}}
+            if refit_best:
+                summary['final_refit']['solver_settings'] = aggregate['solver_settings'][best_index].copy()
             result = {'best_params': best_params, 'best_score': best_score,
                       'best_clf': best_clf, 'scaler': scaler,
                       'agg_results': aggregate, 'all_cv_results': all_cv_results,

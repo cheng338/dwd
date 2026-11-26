@@ -300,6 +300,15 @@ def test_cv_selection_predictions_and_nonruntime_metadata(prior, record_property
     assert actual.best_score_ == expected.best_score_
     assert_array_equal(actual.predict(case.X), expected.predict(case.X))
     for name in ('all_cv_results_', 'agg_cv_results_'):
-        assert prior._encoded(prior._without_runtime(getattr(expected, name))) == prior._encoded(prior._without_runtime(getattr(actual, name)))
+        reference = prior._without_runtime(getattr(expected, name))
+        observed = prior._without_runtime(getattr(actual, name))
+        if name == 'all_cv_results_' and not implicit:
+            # Each fold now exposes the same numerical residual checked on
+            # the fitted estimator above. Apply its inverse/factor tolerance.
+            for a, b in zip(reference, observed, strict=True):
+                for left, right in zip(a['diagnostics'], b['diagnostics'], strict=True):
+                    numerical_difference(left.pop('stationarity_residual'),
+                                         right.pop('stationarity_residual'))
+        assert prior._encoded(reference) == prior._encoded(observed)
     report(record_property, compare_models(prior, expected.best_estimator_, actual.best_estimator_, case.X, bitwise=implicit))
     assert input_state(prior, case.X) == before

@@ -200,7 +200,17 @@ def test_valid_npz_forwards_arrays_options_after_resources_close(
     records = observe_load(command, monkeypatch)
     constructed, received = [], []
     constructor = command.KernGDWD
-    result = {"best_params": {"lambd": 0.1}, "work_summary": {"fixture": True},
+    summary = {"fold_count": 2, "selected_fold_stationarity": {"candidate_index": 0, "met": 1,
+                                                               "missed": 0, "unknown": 1},
+               "final_refit": {"diagnostics": None if scale else {"converged": False,
+                                                                  "stationarity_checked": True,
+                                                                  "termination_reason": "max_iter"}}}
+    result = {"best_params": {"lambd": 0.1}, "work_summary": summary,
+              "agg_results": {"params": [{"lambd": .1}, {"lambd": .2}], "mean_test_score": [.8, .8],
+                              "selected": [True, False], "tied_best": [True, True],
+                              "stationarity": [
+                                  {"met": 1, "missed": 0, "unknown": 1, "termination_reasons": {"unknown": 2}},
+                                  {"met": 0, "missed": 2, "unknown": 0, "termination_reasons": {"max_iter": 2}}]},
               "finite_grid_report": {"status": "unavailable", "scope": "best_among_supplied_candidates",
                                      "reporting_error": "fixture-no-CV"}}
 
@@ -221,13 +231,24 @@ def test_valid_npz_forwards_arrays_options_after_resources_close(
     monkeypatch.setattr(command, "run_resumable_cv", cv)
     argv = arguments(path, run)
     if scale:
-        argv += ["--scale", "--resume", "--cv-only"]
+        argv += ["--scale", "--resume", "--cv-only", "--stopping", "optimality", "--tol", "2e-8"]
     returned = command.main(argv)
-    capsys.readouterr()
+    output = capsys.readouterr().out
+    assert "Candidate 0 (selected) {'lambd': 0.1} | CV accuracy 80.000000%" in output
+    assert ("Candidate 1 (tied best) {'lambd': 0.2} | CV accuracy 80.000000% | "
+            "stationarity met 0, missed 2, unknown 0 | stops max_iter=2") in output
+    assert "max_iter=3, obj_tol=1e-05" in output
+    assert "met the stationarity target in 1/2 CV folds (missed 0, unknown 1)." in output
+    if scale:
+        assert "Full-training refit skipped (--cv-only)." in output
+    else:
+        assert "Final refit missed the stationarity target (stop reason max_iter)." in output
     assert returned is result and len(constructed) == len(received) == 1
     model, data, labels, grid, directory, options = received[0]
     assert model is constructed[0][0]
-    assert constructed[0][1] == {"kernel": "rbf", "random_state": 17, "max_iter": 3}
+    assert constructed[0][1] == {"kernel": "rbf", "random_state": 17, "max_iter": 3,
+                                 "stopping": "optimality" if scale else "objective",
+                                 "tol": 2e-8 if scale else 1e-6}
     np.testing.assert_array_equal(data, X)
     np.testing.assert_array_equal(labels, y)
     assert data.dtype == X.dtype and labels.dtype == y.dtype

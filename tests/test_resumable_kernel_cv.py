@@ -335,7 +335,8 @@ class ResumableKernelCVTests(unittest.TestCase):
     def test_persisted_results_match_returned_scores_timings_and_refit_diagnostics(self):
         for resume in (False, True):
             with self.subTest(resume=resume):
-                result = self.run_example(scale=True, resume=resume)
+                result = self.run_example(clf=self.model(tol=np.longdouble(1e-6)),
+                                          scale=True, resume=resume)
                 saved = json.loads((self.root / 'run' / 'cv-results.json').read_text(
                     encoding='utf-8'))
                 work = json.loads((self.root / 'run' / 'work-summary.json').read_text(
@@ -354,9 +355,44 @@ class ResumableKernelCVTests(unittest.TestCase):
                 self.assertEqual(result['finite_grid_report']['status'], 'available')
                 self.assertEqual(saved['final_refit'], result['work_summary']['final_refit'])
                 self.assertEqual(work, result['work_summary'])
+                winner = result['agg_results']['params'].index(result['best_params'])
+                receipts = [json.loads(path.read_text(encoding='utf-8'))['payload']
+                            for path in self.receipts()]
+                for c, settings in enumerate(saved['agg_results']['solver_settings']):
+                    self.assertEqual(settings, {'stopping': 'fixed', 'tol': 1e-6,
+                                                'max_iter': 3, 'obj_tol': 1e-5})
+                    diagnostics = [row['diagnostics'] for row in receipts if row['candidate_index'] == c]
+                    flags = [diag['converged'] if diag['stationarity_checked'] else None
+                             for diag in diagnostics]
+                    reasons = [diag['termination_reason'] or 'unknown' for diag in diagnostics]
+                    self.assertEqual(saved['agg_results']['stationarity'][c], {
+                        'met': flags.count(True), 'missed': flags.count(False),
+                        'unknown': flags.count(None), 'termination_reasons':
+                            {reason: reasons.count(reason) for reason in set(reasons)}})
+                    for fold, diag in zip(saved['all_cv_results'], diagnostics):
+                        self.assertEqual(fold['diagnostics'][c],
+                                         {field: diag[field] for field in fold['diagnostics'][c]})
+                self.assertEqual(saved['final_refit']['solver_settings'],
+                                 saved['agg_results']['solver_settings'][winner])
+                assessment = saved['agg_results']['stationarity'][winner]
+                self.assertEqual(work['selected_fold_stationarity'],
+                                 {'candidate_index': winner, **{status: assessment[status]
+                                  for status in ('met', 'missed', 'unknown')}})
                 self.assertNotIn('best_clf', saved)
                 self.assertNotIn('scaler', saved)
                 self.assert_work(result, 0 if resume else 4, 4 if resume else 0, True)
+
+    def test_selected_fold_stationarity_retains_unknown_and_replayed_flags(self):
+        timings = dict.fromkeys(('preparation_seconds', 'runtime', 'score_seconds', 'scaling_seconds'), 0.)
+        records = [{0: {**timings, 'diagnostics': {'converged': False}},
+                    1: {**timings, 'diagnostics': {'converged': flag, 'stationarity_checked': checked,
+                                                   'termination_reason': None}}}
+                   for flag, checked in ((True, True), (False, True), (False, False))]
+        summary = example._work_summary(records, [{1}, set(), {0, 1}], 0., 0., 0.,
+                                        False, 1, None, 1, None, best_index=1)
+        self.assertEqual(summary['selected_fold_stationarity'],
+                         {'candidate_index': 1, 'met': 1, 'missed': 1, 'unknown': 1})
+        self.assertFalse(summary['final_refit']['performed'])
 
     def test_summary_assembly_failure_preserves_selected_scores_and_model(self):
         baseline = self.run_example('baseline')
@@ -762,6 +798,7 @@ class ResumableKernelCVTests(unittest.TestCase):
         mutations = [dict(X=changed_X), dict(y=changed_y),
                      dict(params={'lambd': [.2, .08]}),
                      dict(clf=self.model(max_iter=4)),
+                     dict(clf=self.model(stopping='optimality')), dict(clf=self.model(tol=1e-7)),
                      dict(clf=self.model(random_state=24)), dict(scale=True),
                      dict(cv=self.folds[::-1])]
         before = {path: path.read_bytes() for path in self.receipts()}
@@ -841,13 +878,17 @@ class ResumableKernelCVTests(unittest.TestCase):
                         self.run_example('fold-' + str(index), cv=[fold, self.folds[1]])
 
     def test_candidate_order_and_first_tie_match_original_selection(self):
-        params = {'lambd': [.2, .08], 'q': [2., 1.]}
+        params = {'lambd': [.2, .08], 'q': [2., 1.], 'tol': [2e-6]}
         with patch.object(example, 'check_scoring', return_value=lambda model, X, y: .5):
             result = self.run_example(params=params)
         candidates = DoL2LoD(params)
         self.assertEqual(result['agg_results']['params'], candidates)
         self.assertEqual(result['best_params'], candidates[0])
         self.assertEqual(result['best_score'], .5)
+        self.assertEqual(result['agg_results']['selected'], [True, False, False, False])
+        self.assertEqual(result['agg_results']['tied_best'], [True] * len(candidates))
+        self.assertEqual([s['tol'] for s in result['agg_results']['solver_settings']],
+                         [2e-6] * len(candidates))
         self.assertEqual(result['best_clf'].lambd, .2)
         self.assertEqual(result['best_clf'].q, 2.)
         report = result['finite_grid_report']

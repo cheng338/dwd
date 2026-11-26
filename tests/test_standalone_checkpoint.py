@@ -121,13 +121,15 @@ class StandaloneCheckpointTests(unittest.TestCase):
                 checkpoint._file_hash(path)
 
     def test_cli_validation_is_before_data_access(self):
-        with contextlib.redirect_stderr(io.StringIO()):
+        with patch.object(Path, 'open') as open_file, contextlib.redirect_stderr(io.StringIO()):
             for extra in (['--jobs', '0'], ['--folds', '1'], ['--gamma', 'nan'],
-                          ['--seed', '-1'], ['--max-iter', '0']):
+                          ['--seed', '-1'], ['--max-iter', '0'], ['--stopping', 'validation'],
+                          ['--tol', '0'], ['--tol', '-1'], ['--tol', 'nan'], ['--tol', 'inf']):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit) as raised:
                     command.main(['--data', 'absent.npz', '--run-dir', 'unused',
                                   '--lambd', '.1', '--gamma', '.2'] + extra)
                 self.assertEqual(raised.exception.code, 2)
+            open_file.assert_not_called()
 
     def test_cli_uses_declared_grid_folds_and_seed_without_test_data(self):
         from _grid_report import summarize_grid
@@ -150,7 +152,7 @@ class StandaloneCheckpointTests(unittest.TestCase):
                     command.main(['--data', str(path), '--run-dir', str(Path(folder)/'run'),
                                   '--lambd', '.1', '.2', '--gamma', '.3', '.4',
                                   '--folds', '2', '--seed', '17', '--jobs', '2',
-                                  '--scale', '--resume', '--cv-only'])
+                                  '--scale', '--resume', '--cv-only', '--stopping', 'fixed'])
                 self.assertIn('Best among 4 supplied candidates:', output.getvalue())
                 self.assertIn('equal-fold CV accuracy 50.000000%', output.getvalue())
                 self.assertIn('selection retains the first exact maximum', output.getvalue())
@@ -158,6 +160,8 @@ class StandaloneCheckpointTests(unittest.TestCase):
                 self.assertNotIn('Finite-grid report unavailable', output.getvalue())
                 args, kwargs = run.call_args
                 self.assertEqual(args[0].random_state, 17)
+                self.assertEqual(args[0].stopping, 'fixed')
+                self.assertEqual(args[0].max_iter, 100)
                 self.assertEqual(args[3], {'lambd': [.1, .2],
                                           'kernel_kws': [{'gamma': .3}, {'gamma': .4}]})
                 self.assertTrue(kwargs['cv'].shuffle)

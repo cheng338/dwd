@@ -61,6 +61,47 @@ def _accuracy_means(folds, metric, n_settings):
             for s in range(n_settings)]
 
 
+_STOPPING_PARAMETERS = ('stopping', 'max_iter', 'tol', 'obj_tol')
+
+
+def _cv_fit_diagnostics(clf):
+    """Snapshot scalar fit evidence before the fold estimator is reused."""
+    def scalar(name):
+        # A generic cv_init estimator need not implement DWD diagnostics.
+        # Inspect stored values without evaluating unrelated user properties.
+        value = getattr_static(clf, name, None)
+        if type(value) in (bool, int, float, str):
+            return value
+        if isinstance(value, (np.ndarray, np.generic)):
+            array = np.asarray(value)
+            if array.ndim == 0 and array.dtype.kind in 'biufU':
+                return array.item()
+        return None
+
+    result = {name: scalar(name) for name in _STOPPING_PARAMETERS}
+    for name in ('stationarity_checked', 'converged', 'termination_reason',
+                 'n_iter', 'returned_iteration', 'stationarity_residual'):
+        result[name] = scalar(name + '_')
+    return result
+
+
+def _stationarity_summary(diagnostics):
+    """Count returned-state assessments and actual stop reasons independently."""
+    summary = {'met': 0, 'missed': 0, 'unknown': 0, 'termination_reasons': {}}
+    for fit in diagnostics:
+        flag = fit.get('converged') if fit.get('stationarity_checked') is True else None
+        if type(flag) is bool:
+            summary['met' if flag else 'missed'] += 1
+        else:
+            summary['unknown'] += 1
+        reason = fit.get('termination_reason')
+        if not isinstance(reason, str):
+            reason = 'unknown'
+        reasons = summary['termination_reasons']
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return summary
+
+
 def _validate_score(value, candidate, context, fold_index=None):
     """Reject invalid scorer output without changing valid scalar arithmetic."""
     try:
@@ -253,6 +294,12 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
     ------
     best_params, best_scores, best_clf, agg_results, all_cv_results
 
+    Each aggregate row includes its solver_settings, stationarity counts
+    (met, missed, unknown, termination_reasons), and selected and tied_best
+    flags. Each fold's diagnostics column gives the corresponding returned
+    iteration, stationarity assessment and residual. best_clf contains the
+    separate full-training refit when refit_best is True.
+
     Nonfinite, non-real or nonscalar train/test scorer outputs raise with
     candidate and fold context before selection or refitting. Invalid
     candidates are not silently excluded. Folds are numbered from zero.
@@ -360,9 +407,19 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
 
     # get the best tuning parameter setting
     idx_best = (max(range(n_settings), key=accuracy_means['test_score'].__getitem__)
-                if accuracy_scoring else np.argmax(agg_results['mean_test_score']))
+                if accuracy_scoring else int(np.argmax(agg_results['mean_test_score'])))
     best_params = all_param_settings[idx_best]
     best_score = agg_results['mean_test_score'][idx_best]
+    comparison_scores = accuracy_means.get('test_score', agg_results['mean_test_score'])
+    agg_results['selected'] = [s == idx_best for s in range(n_settings)]
+    agg_results['tied_best'] = [bool(value == comparison_scores[idx_best])
+                                for value in comparison_scores]
+    agg_results['stationarity'] = [
+        _stationarity_summary(fold['diagnostics'][s] for fold in all_cv_results)
+        for s in range(n_settings)]
+    agg_results['solver_settings'] = [
+        {name: fit[name] for name in _STOPPING_PARAMETERS}
+        for fit in all_cv_results[0]['diagnostics']]
 
     if refit_best:
         # refit classifier on full training data with best parameters
@@ -388,6 +445,7 @@ def get_path_scores(clf, X_train, y_train, X_test, y_test, scorer, params,
                   'train_score': [],
                   'test_score': [],
                   'runtime': [],
+                  'diagnostics': [],
                   'init_time': 0.0}
     if _accuracy_scoring:
         cv_results.update({name: [] for name in
@@ -428,6 +486,7 @@ def get_path_scores(clf, X_train, y_train, X_test, y_test, scorer, params,
         start_time = time()
         clf.fit(X_train, y_train)
         runtime = time() - start_time
+        cv_results['diagnostics'].append(_cv_fit_diagnostics(clf))
 
         tr_score = _validate_score(scorer(clf, X_train, score_train),
                                    param_setting, 'train score', fold_index)

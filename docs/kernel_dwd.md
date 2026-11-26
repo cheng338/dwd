@@ -434,9 +434,11 @@ checks, not a general certificate of distance to the optimum or predictive error
 `GenDWDCV` and `KernGDWDCV` apply their stopping controls to the candidate fits
 and final refit. Inspect `search.best_estimator_.converged_` and
 `search.best_estimator_.stationarity_residual_` after `search.fit(...)`.
-Those fields describe the selected final refit, not all candidate/fold fits;
-the CV score table does not certify their convergence. If every fold must meet
-the target, retain and check those fits explicitly in your validation procedure.
+Those fields describe the selected full-training refit. To check each
+candidate's validation folds, read its met, missed and unknown counts in
+`search.agg_cv_results_['stationarity']`. The corresponding entries in
+`search.all_cv_results_[fold]['diagnostics']` give each fold's stop reason
+and returned-state residual.
 
 ### Reading convergence diagnostics
 
@@ -1241,6 +1243,23 @@ train/test scorer outputs. Invalid outputs raise before choosing/refitting a
 winner rather than silently excluding a candidate. Numeric Python/NumPy scalars
 and zero-dimensional numeric arrays are supported; object-dtype scorer results
 are outside this contract. Valid-score aggregation and first-tie ordering are unchanged.
+
+For each candidate, `agg_cv_results_['stationarity']` gives the numbers of
+folds whose returned estimator met or missed its stationarity target, the
+number with an unknown assessment, and counts by actual termination reason.
+Read these alongside `mean_test_score`, `solver_settings`, `tied_best` and
+`selected` at the same candidate index. The first candidate among exact top
+ties is selected. The stopping settings include the iteration cap, the
+objective-change tolerance (`obj_tol`) and the stationarity tolerance (`tol`).
+An objective-change stop can return a model that misses the stationarity
+target. A custom estimator without DWD stationarity evidence contributes
+an unknown assessment.
+
+`all_cv_results_[fold]['diagnostics'][candidate]` contains the individual
+fit's iteration count, returned iteration, stopping reason and stationarity
+residual. The full-training refit is available through `best_estimator_`.
+Direct `run_cv` calls return these tables as `agg_results` and
+`all_cv_results`, and the optional refitted estimator as `best_clf`.
 
 Cache equality accounts for kernel parameters (including nested arrays), data
 values/order after the solver's dtype conversion, sparse versus dense representation,
