@@ -25,7 +25,7 @@ class PredictionNormSourceChecksTests(unittest.TestCase):
             calls.append(path)
             return original(path,*args,**kwargs)
         with patch.object(Path,'resolve',resolve):
-            self.assertEqual(norms._kernel_source_status(), (True, True))
+            self.assertTrue(norms._source_functions_ok())
         counts=Counter(calls)
         self.assertGreater(len(counts),1)
         self.assertTrue(all(count==1 for count in counts.values()),counts)
@@ -130,7 +130,7 @@ class PredictionNormSourceChecksTests(unittest.TestCase):
             return False
         with patch.object(norms,'_source_function',checked):
             with self.assertRaisesRegex(OSError,'last helper'):
-                norms._kernel_source_status()
+                norms._source_functions_ok()
         self.assertEqual(len(calls),7)
 
     def test_resolution_passes_do_not_retain_filesystem_state(self):
@@ -146,9 +146,9 @@ class PredictionNormSourceChecksTests(unittest.TestCase):
             with patch.object(Path,'resolve',resolve):
                 if iteration:
                     with self.assertRaisesRegex(PermissionError,'changed access'):
-                        norms._kernel_source_status()
+                        norms._source_functions_ok()
                 else:
-                    self.assertEqual(norms._kernel_source_status(), (True, True))
+                    self.assertTrue(norms._source_functions_ok())
             self.assertIn(target,calls)
 
     def test_symlink_retarget_is_seen_by_the_next_direct_check(self):

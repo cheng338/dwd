@@ -14,7 +14,7 @@ import sklearn.metrics.pairwise as pw
 from threadpoolctl import threadpool_limits
 from sklearn.utils.extmath import row_norms
 from dwd.gen_kern_dwd import KernGDWD
-from dwd import kernel_utils as ku
+from dwd import _rbf, kernel_utils as ku
 from dwd import _prediction_norms as pn
 from dwd import _guarded_rbf as guarded_module
 from dwd._guarded_rbf import guarded_rbf, _packed_flags
@@ -43,14 +43,18 @@ def fit(X,y,**kwargs):
                     initialization='zero',stopping='fixed',max_iter=5,random_state=7,**kwargs).fit(X,y)
 
 
+def shifted_model_and_query():
+    origin = float(2**40)
+    train = (origin + np.array([0., 1., 4., 5.]))[:, None]
+    query = (origin + np.array([2., 3.]))[:, None]
+    model = KernGDWD(kernel='rbf', kernel_kws={'gamma': .5}, lambd=.01,
+                     stopping='fixed', max_iter=20, random_state=7)
+    return model.fit(train, [-1, -1, 1, 1]), query
+
+
 class GuardedRBFTests(unittest.TestCase):
     def test_fitted_norm_sum_scores_survive_a_pairwise_wrapper(self):
-        origin = float(2**40)
-        train = (origin + np.array([0., 1., 4., 5.]))[:, None]
-        query = (origin + np.array([2., 3.]))[:, None]
-        model = KernGDWD(kernel='rbf', kernel_kws={'gamma': .5}, lambd=.01,
-                         stopping='fixed', max_iter=20, random_state=7)
-        model.fit(train, [-1, -1, 1, 1])
+        model, query = shifted_model_and_query()
         self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
         expected = model.decision_function(query)
         np.testing.assert_array_equal(model.predict(query), [-1, 1])
@@ -73,14 +77,24 @@ class GuardedRBFTests(unittest.TestCase):
                         if reload_sources:
                             importlib.reload(pn)
 
-    def test_guarded_norm_sum_still_observes_its_custom_fallback(self):
-        from dwd import _rbf
-        train = np.array([[0.], [1.], [4.], [5.]])
-        model = fit(train, [-1, -1, 1, 1])
-        self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
-        with patch.object(_rbf, 'norm_sum_rbf', wraps=_rbf.norm_sum_rbf) as wrapper:
-            model.decision_function(train.copy(), prediction_batch_size=None)
-        wrapper.assert_called_once()
+    def test_restoring_norm_sum_hooks_restores_corrected_predictions(self):
+        model, query = shifted_model_and_query()
+        expected = model.decision_function(query)
+        for hook in ('row_norms', 'norm_sum_rbf', '_norm_sum_rbf_with_norms'):
+            with self.subTest(hook=hook):
+                try:
+                    with patch.object(ku, 'pairwise_kernels', wraps=ku.pairwise_kernels) as dispatcher:
+                        with patch.object(_rbf, hook, wraps=getattr(_rbf, hook)) as custom:
+                            importlib.reload(pn)
+                            model.decision_function(query, prediction_batch_size=None)
+                            custom.assert_called()
+                        for batch in (None, 1):
+                            actual = model.decision_function(query, prediction_batch_size=batch)
+                            np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-14)
+                        np.testing.assert_array_equal(model.predict(query), [-1, 1])
+                        dispatcher.assert_not_called()
+                finally:
+                    importlib.reload(pn)
 
     def test_integrated_fitted_cache_hook_and_error_policy_lifecycle(self):
         records=[]

@@ -63,3 +63,10 @@ def _norm_sum_rbf_with_norms(X, Y, *, gamma, x_norm, self_kernel=False):
             K[stop:, start:stop] = K[start:stop, stop:].T
         np.fill_diagonal(K, 1.0)
     return K
+
+
+# Keep the defining module's functions available when a customization predates
+# the first prediction (or a reload of the prediction optimizations).
+_IMPORTED_ROW_NORMS = row_norms
+_ORIGINAL_NORM_SUM_RBF = norm_sum_rbf
+_ORIGINAL_SUM_WITH_NORMS = _norm_sum_rbf_with_norms
