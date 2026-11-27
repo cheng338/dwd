@@ -738,7 +738,7 @@ def test_sparse_companion_payload_and_fill_keep_distinct_labels(dtype, stored, f
 
 @pytest.mark.parametrize("case", ["native", "python_fill", "narrow_fill", "swapped", "signed", "nullable"])
 def test_only_exact_native_uint64_frames_bypass_value_probes(case, monkeypatch):
-    import dwd.model_selection as selection
+    from dwd import _sparse_search
 
     values = np.array([0, 2**53 + 1] * 4, dtype=np.uint64)
     sparse = pd.arrays.SparseArray(values, fill_value=np.uint64(0))
@@ -753,12 +753,12 @@ def test_only_exact_native_uint64_frames_bypass_value_probes(case, monkeypatch):
         second = pd.array(second, dtype="UInt64")
     target = pd.DataFrame({0: sparse, 1: second, 2: values.copy()})
     called = []
-    probe = selection._frame_numeric_probe
+    probe = _sparse_search._frame_numeric_probe
     def recording_probe(array, pd):
         called.append(array.dtype)
         return probe(array, pd)
-    monkeypatch.setattr(selection, "_frame_numeric_probe", recording_probe)
-    loses = selection._multioutput_sparse_target_loses(target, pd)
+    monkeypatch.setattr(_sparse_search, "_frame_numeric_probe", recording_probe)
+    loses = _sparse_search._multioutput_sparse_target_loses(target, pd)
     assert bool(called) == (case != "native")
     if case == "native":
         assert not loses
