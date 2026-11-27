@@ -984,10 +984,11 @@ when NumPy error handling is later changed; invalid feature inputs are still
 rejected. A fitted guarded norm-sum model keeps its distance correction when
 the sklearn pairwise dispatcher is wrapped. A fitted guarded sklearn model
 likewise keeps its distance correction when a separate norm-sum helper is
-wrapped. Replacements on the fitted mode's own fallback path remain observable.
-Copied or
-partitioned queries are not promised bitwise identity because BLAS/batch rounding
-and self-kernel mirroring can differ.
+wrapped. The sklearn fallback honors replacements of its dispatcher, registered
+RBF function, pairwise validator, distance function and row-norm helper. The
+norm-sum fallback honors replacements of its two evaluators and its row-norm
+helper. Copied or partitioned queries are not promised bitwise identity because
+BLAS/batch rounding and self-kernel mirroring can differ.
 
 Older serialized models, including guarded v1 models, retain their recorded
 construction and arithmetic behavior; refit to use the current correction.

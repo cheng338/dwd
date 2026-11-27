@@ -18,6 +18,19 @@ def function_at(filename, name='checked', module='example'):
 
 
 class PredictionNormSourceChecksTests(unittest.TestCase):
+    def test_missing_sklearn_dispatch_bindings_decline_during_initialization(self):
+        for name in ('row_norms', 'PAIRWISE_KERNEL_FUNCTIONS'):
+            with self.subTest(binding=name):
+                original = getattr(norms.pairwise, name)
+                try:
+                    delattr(norms.pairwise, name)
+                    importlib.reload(norms)
+                    self.assertFalse(norms.sklearn_kernel_sources_ok())
+                    self.assertFalse(norms.standard_kernel_sources_ok())
+                finally:
+                    setattr(norms.pairwise, name, original)
+                    importlib.reload(norms)
+
     def test_initialization_resolves_each_distinct_path_once(self):
         original=Path.resolve
         calls=[]

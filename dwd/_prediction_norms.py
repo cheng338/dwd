@@ -79,11 +79,14 @@ def _source_functions_ok():
 _SOURCE_OK = _source_functions_ok()
 
 
+def _registered_sklearn_rbf():
+    registry = getattr(pairwise, 'PAIRWISE_KERNEL_FUNCTIONS', None)
+    return registry.get('rbf') if type(registry) is dict else None
+
+
 def _sklearn_fallback_hooks():
-    registry = pairwise.PAIRWISE_KERNEL_FUNCTIONS
-    rbf = registry.get('rbf') if type(registry) is dict else None
-    return (ku.pairwise_kernels, rbf, pairwise.euclidean_distances,
-            pairwise.check_pairwise_arrays, pairwise.row_norms)
+    return (ku.pairwise_kernels, _registered_sklearn_rbf(), pairwise.euclidean_distances,
+            pairwise.check_pairwise_arrays, getattr(pairwise, 'row_norms', None))
 
 
 def _check_sklearn_fallback(hooks):
@@ -220,15 +223,14 @@ def standard_kernel_sources_ok():
         and ku.pairwise_kernels is _PAIRWISE
         and pairwise.pairwise_kernels is _PAIRWISE
         and extmath.row_norms is _ROW_NORMS
-        and pairwise.row_norms is _ROW_NORMS
+        and getattr(pairwise, 'row_norms', None) is _ROW_NORMS
         and _rbf.row_norms is _ROW_NORMS
         and _rbf.norm_sum_rbf is _NORM_SUM
         and _rbf._norm_sum_rbf_with_norms is _SUM_WITH_NORMS
         and pairwise.rbf_kernel is _RBF
         and pairwise.euclidean_distances is _EUCLIDEAN
         and pairwise.check_pairwise_arrays is _CHECK
-        and type(pairwise.PAIRWISE_KERNEL_FUNCTIONS) is dict
-        and pairwise.PAIRWISE_KERNEL_FUNCTIONS.get('rbf') is _RBF
+        and _registered_sklearn_rbf() is _RBF
     )
 
 
