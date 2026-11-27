@@ -13,6 +13,13 @@ from ._kernel_linear_system import KernelLinearSystem, _sum
 
 
 class SpectralLinearSystem(KernelLinearSystem):
+    """Use the original K, shift, mean and size for inherited equation checks.
+
+    Those checks update `info` and lazily initialize residual bounds. The
+    eigenbasis supplies the inverse and constrained candidate used by refinement.
+    A successful constrained solve publishes its checked product in `last_product`.
+    """
+
     def __init__(self, K, shift, vectors, values):
         self.K, self.shift, self.n = K, float(shift), len(K)
         self.mean = self.K.mean(axis=0)
@@ -299,11 +306,21 @@ class SpectralLinearSystem(KernelLinearSystem):
     def _solve_constrained(self, rhs, target_sum):
         x, s = self._candidate(rhs, target_sum)
         x, s, initial = self._measure_with_native_trial(rhs, target_sum, x, s)
-        budget, initial_residual = 3, None
+        return self._refine_original_equations(
+            rhs, target_sum, x, s, initial,
+            'The coefficient/eigenbasis reference failed residual accuracy '
+            'after bounded refinement; no Cholesky substitution was made.')
+
+    def _refine_original_equations(self, rhs, target_sum, x, s, initial, failure_message,
+                                   *, candidate=False):
+        """Apply one bounded refinement policy to solves and coefficient candidates."""
+        # Candidate rechecks explicitly request a fresh product after x changes.
+        measure_options = {'product': None} if candidate else {}
+        result_options = {'candidate': True} if candidate else {}
+        budget, initial_residual = 3, initial[4]
         for refinement in range(9):
-            measured = initial if refinement == 0 else self._measure(rhs, target_sum, x, s)
-            if initial_residual is None:
-                initial_residual = measured[4]
+            measured = initial if refinement == 0 else self._measure(
+                rhs, target_sum, x, s, **measure_options)
             budget = self._refinement_budget(refinement, budget, initial_residual, measured)
             if not measured[0] and refinement < budget:
                 corrected = self._try_intercept_refinement(rhs, target_sum, x, s, measured)
@@ -311,21 +328,20 @@ class SpectralLinearSystem(KernelLinearSystem):
                     s, measured = corrected
                     if refinement >= 3:
                         self.info['extended_refinement_steps'] = self.info.get('extended_refinement_steps', 0) + 1
-            good, residual, constraint, product, maximum, error = measured
+            good, residual, constraint, _, _, _ = measured
             if good:
-                return self._record_checked_result(x, s, measured)
+                return self._record_checked_result(x, s, measured, **result_options)
             if refinement == budget:
                 polished = self._try_readout_refinement(rhs, target_sum, x, s)
                 if polished is not None:
-                    return self._record_checked_result(*polished)
-                raise FloatingPointError('The coefficient/eigenbasis reference failed residual accuracy '
-                                         'after bounded refinement; no Cholesky substitution was made.')
+                    return self._record_checked_result(*polished, **result_options)
+                raise FloatingPointError(failure_message)
             try:
                 x, s = self._refine_step(x, s, residual, constraint, refinement >= 3)
             except FloatingPointError:
                 polished = self._try_readout_refinement(rhs, target_sum, x, s)
                 if polished is not None:
-                    return self._record_checked_result(*polished)
+                    return self._record_checked_result(*polished, **result_options)
                 raise
 
     def refine_candidate(self, rhs, x, s, scores):
@@ -359,33 +375,6 @@ class SpectralLinearSystem(KernelLinearSystem):
 
     def _refine_candidate(self, rhs, x, s, scores):
         x, s, initial = self._measure_with_native_trial(rhs, 0., x, s, product=scores)
-        budget, initial_residual = 3, None
-        for refinement in range(9):
-            measured = initial if refinement == 0 else self._measure(
-                rhs, 0., x, s, product=scores)
-            if initial_residual is None:
-                initial_residual = measured[4]
-            budget = self._refinement_budget(refinement, budget, initial_residual, measured)
-            if not measured[0] and refinement < budget:
-                corrected = self._try_intercept_refinement(rhs, 0., x, s, measured)
-                if corrected is not None:
-                    s, measured = corrected
-                    if refinement >= 3:
-                        self.info['extended_refinement_steps'] = self.info.get('extended_refinement_steps', 0) + 1
-            good, residual, constraint, product, maximum, error = measured
-            if good:
-                return self._record_checked_result(x, s, measured, candidate=True)
-            if refinement == budget:
-                polished = self._try_readout_refinement(rhs, 0., x, s)
-                if polished is not None:
-                    return self._record_checked_result(*polished, candidate=True)
-                raise FloatingPointError('The coefficient-reference MM candidate failed original-system '
-                                         'accuracy after bounded spectral refinement.')
-            try:
-                x, s = self._refine_step(x, s, residual, constraint, refinement >= 3)
-            except FloatingPointError:
-                polished = self._try_readout_refinement(rhs, 0., x, s)
-                if polished is not None:
-                    return self._record_checked_result(*polished, candidate=True)
-                raise
-            scores = None
+        return self._refine_original_equations(
+            rhs, 0., x, s, initial, 'The coefficient-reference MM candidate failed '
+            'original-system accuracy after bounded spectral refinement.', candidate=True)
