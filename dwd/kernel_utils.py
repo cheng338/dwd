@@ -105,15 +105,17 @@ class KernelClfMixin(ExactLabelClassifierMixin):
             mode = getattr(self, 'kernel_computation_', None)
             if kernel == 'rbf' and mode in ('guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
                                           'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2'):
-                from ._prediction_norms import standard_kernel_sources_ok
-                if standard_kernel_sources_ok():
+                from ._prediction_norms import norm_sum_kernel_sources_ok, standard_kernel_sources_ok
+                norm_sum = mode in ('guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')
+                sources_ok = norm_sum_kernel_sources_ok if norm_sum else standard_kernel_sources_ok
+                if sources_ok():
                     from ._guarded_rbf import guarded_rbf
                     if mode in ('guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2'):
                         return guarded_rbf(basis, X, gamma=(kernel_kws or {}).get('gamma'),
-                                           mode='norm_sum' if mode == 'guarded_norm_sum_rel_v2' else 'sklearn',
+                                           mode='norm_sum' if norm_sum else 'sklearn',
                                            self_kernel=X is basis, preserve_errors=True)
                     return guarded_rbf(basis, X, gamma=(kernel_kws or {}).get('gamma'),
-                                       mode='norm_sum' if mode == 'guarded_norm_sum_rel_v1' else 'sklearn',
+                                       mode='norm_sum' if norm_sum else 'sklearn',
                                        self_kernel=X is basis)
             if (kernel == 'rbf' and
                     mode in ('norm_sum', 'guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')):

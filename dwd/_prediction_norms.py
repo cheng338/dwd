@@ -13,6 +13,7 @@ from . import _sparse_features as sparse_features
 from . import _guarded_rbf as guarded
 
 _ROW_NORMS = extmath.row_norms
+_NORM_SUM_ROW_NORMS = _rbf.row_norms
 _PAIRWISE = ku.pairwise_kernels
 _RBF = pairwise.rbf_kernel
 _EUCLIDEAN = pairwise.euclidean_distances
@@ -57,25 +58,32 @@ def _source_function(function, module, name, *, _resolved=None):
         return False
 
 
-def _source_functions_ok():
+def _kernel_source_status():
     # A single initialization checks several functions from the same files.
     # Resolve each path once in this pass; do not retain filesystem state for
     # later direct checks or a module reload.
     resolved = {}
-    functions = (
-        (_ROW_NORMS, extmath, 'row_norms'),
-        (_RBF, pairwise, 'rbf_kernel'),
-        (_PAIRWISE, pairwise, 'pairwise_kernels'),
-        (_EUCLIDEAN, pairwise, 'euclidean_distances'),
-        (_CHECK, pairwise, 'check_pairwise_arrays'),
-        (_NORM_SUM, _rbf, 'norm_sum_rbf'),
-        (_SUM_WITH_NORMS, _rbf, '_norm_sum_rbf_with_norms'),
-    )
-    # Preserve eager checking of every helper, including exception behavior.
-    return all(tuple(_source_function(*args, _resolved=resolved) for args in functions))
+    def check(function, module, name):
+        return _source_function(function, module, name, _resolved=resolved)
+
+    row_ok = check(_ROW_NORMS, extmath, 'row_norms')
+    sklearn_ok = all((
+        check(_RBF, pairwise, 'rbf_kernel'),
+        check(_PAIRWISE, pairwise, 'pairwise_kernels'),
+        check(_EUCLIDEAN, pairwise, 'euclidean_distances'),
+        check(_CHECK, pairwise, 'check_pairwise_arrays'),
+    ))
+    norm_sum_ok = all((
+        check(_NORM_SUM, _rbf, 'norm_sum_rbf'),
+        check(_SUM_WITH_NORMS, _rbf, '_norm_sum_rbf_with_norms'),
+    ))
+    # The fallback calls its own imported row_norms binding.
+    fallback_row_ok = (row_ok if _NORM_SUM_ROW_NORMS is _ROW_NORMS
+                       else check(_NORM_SUM_ROW_NORMS, extmath, 'row_norms'))
+    return row_ok and sklearn_ok and norm_sum_ok, fallback_row_ok and norm_sum_ok
 
 
-_SOURCE_OK = _source_functions_ok()
+_SOURCE_OK, _NORM_SUM_SOURCE_OK = _kernel_source_status()
 
 
 def _sparse_source_functions_ok():
@@ -147,6 +155,16 @@ def _canonical_csr_inputs(train, query, original_query):
     # Inspect the represented indices afresh. Never trust SciPy's mutable
     # canonicality flags, a prior prediction, or read-only status on buffers.
     return _CSR_CANONICAL(train) and _CSR_CANONICAL(query)
+
+
+def norm_sum_kernel_sources_ok():
+    """Preserve customizations of the fitted norm-sum evaluator's fallback."""
+    return (
+        _NORM_SUM_SOURCE_OK
+        and _rbf.row_norms is _NORM_SUM_ROW_NORMS
+        and _rbf.norm_sum_rbf is _NORM_SUM
+        and _rbf._norm_sum_rbf_with_norms is _SUM_WITH_NORMS
+    )
 
 
 def standard_kernel_sources_ok():

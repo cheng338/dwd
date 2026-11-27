@@ -1,5 +1,6 @@
 """Selective RBF distance repair, fitted-policy and cache regressions."""
 import hashlib
+import importlib
 import math
 import pickle
 import unittest
@@ -43,6 +44,44 @@ def fit(X,y,**kwargs):
 
 
 class GuardedRBFTests(unittest.TestCase):
+    def test_fitted_norm_sum_scores_survive_a_pairwise_wrapper(self):
+        origin = float(2**40)
+        train = (origin + np.array([0., 1., 4., 5.]))[:, None]
+        query = (origin + np.array([2., 3.]))[:, None]
+        model = KernGDWD(kernel='rbf', kernel_kws={'gamma': .5}, lambd=.01,
+                         stopping='fixed', max_iter=20, random_state=7)
+        model.fit(train, [-1, -1, 1, 1])
+        self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
+        expected = model.decision_function(query)
+        np.testing.assert_array_equal(model.predict(query), [-1, 1])
+
+        for mode in ('guarded_norm_sum_rel_v2', 'guarded_norm_sum_rel_v1'):
+            model.kernel_computation_ = mode
+            restored = pickle.loads(pickle.dumps(model))
+            for reload_sources in (False, True):
+                with self.subTest(mode=mode, reload_sources=reload_sources):
+                    try:
+                        with patch.object(ku, 'pairwise_kernels', wraps=ku.pairwise_kernels) as wrapper:
+                            if reload_sources:
+                                importlib.reload(pn)
+                            for batch in (None, 1):
+                                actual = restored.decision_function(query, prediction_batch_size=batch)
+                                np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-14)
+                            np.testing.assert_array_equal(restored.predict(query), [-1, 1])
+                            wrapper.assert_not_called()
+                    finally:
+                        if reload_sources:
+                            importlib.reload(pn)
+
+    def test_guarded_norm_sum_still_observes_its_custom_fallback(self):
+        from dwd import _rbf
+        train = np.array([[0.], [1.], [4.], [5.]])
+        model = fit(train, [-1, -1, 1, 1])
+        self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
+        with patch.object(_rbf, 'norm_sum_rbf', wraps=_rbf.norm_sum_rbf) as wrapper:
+            model.decision_function(train.copy(), prediction_batch_size=None)
+        wrapper.assert_called_once()
+
     def test_integrated_fitted_cache_hook_and_error_policy_lifecycle(self):
         records=[]
         def record(case,**data):
