@@ -79,6 +79,17 @@ def _validate_residual_check_order(estimator):
         backend=estimator.backend)
 
 
+def _uses_class_construction_methods(estimator):
+    """Check the three bound methods against their current class definitions."""
+    return (
+        getattr(estimator._compute_kernel, '__func__', None)
+        is KernelClfMixin._compute_kernel
+        and getattr(estimator._compute_training_kernel, '__func__', None)
+            is KernGDWD._compute_training_kernel
+        and getattr(estimator._known_psd_kernel, '__func__', None)
+            is KernGDWD._known_psd_kernel)
+
+
 class KernGDWD(KernelClfMixin, BaseEstimator):
     r"""
     Kernel Generalized Distance Weighted Discrimination
@@ -414,12 +425,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             and isinstance(self.kernel, str) and self.kernel == 'rbf'
             and self.backend == 'auto'
             and effective_acceleration in (None, 'restart') and self.callback is None
-            and getattr(self._compute_kernel, '__func__', None)
-                is KernelClfMixin._compute_kernel
-            and getattr(self._compute_training_kernel, '__func__', None)
-                is KernGDWD._compute_training_kernel
-            and getattr(self._known_psd_kernel, '__func__', None)
-                is KernGDWD._known_psd_kernel
+            and _uses_class_construction_methods(self)
             and (not used_cv_cache or (
                 getattr(self, '_cv_trusted_rbf_construction', False)
                 and getattr(self.cv_init, '__func__', None) is KernGDWD.cv_init
@@ -487,12 +493,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         return (self.rbf_computation == 'direct'
                 and isinstance(self.kernel, str) and self.kernel == 'rbf'
                 and not (set(self.kernel_kws or {}) - {'gamma'})
-                and getattr(self._compute_kernel, '__func__', None)
-                    is KernelClfMixin._compute_kernel
-                and getattr(self._compute_training_kernel, '__func__', None)
-                    is KernGDWD._compute_training_kernel
-                and getattr(self._known_psd_kernel, '__func__', None)
-                    is KernGDWD._known_psd_kernel
+                and _uses_class_construction_methods(self)
                 and self._known_psd_kernel())
 
     def _guarded_rbf_eligible(self):
@@ -709,12 +710,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         # happen to be bound later when fit reuses this cache.
         trusted_rbf = (
             isinstance(self.kernel, str) and self.kernel == 'rbf'
-            and getattr(self._compute_kernel, '__func__', None)
-                is KernelClfMixin._compute_kernel
-            and getattr(self._compute_training_kernel, '__func__', None)
-                is KernGDWD._compute_training_kernel
-            and getattr(self._known_psd_kernel, '__func__', None)
-                is KernGDWD._known_psd_kernel
+            and _uses_class_construction_methods(self)
             and getattr(self.cv_init, '__func__', None) is KernGDWD.cv_init
             and getattr(self._cv_cache_matches, '__func__', None)
                 is KernGDWD._cv_cache_matches

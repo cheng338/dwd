@@ -253,8 +253,9 @@ original/centered/anchor constrained solve must be exhausted, followed by failur
 of its certified MM-function recovery. An unrelated objective-descent rejection,
 callback exception, memory error, or cancellation does not trigger this restart.
 
-This applies only to named RBF kernels built internally by the package's unchanged
-construction methods, with valid known-PSD parameters. A reused CV kernel also
+This applies only to internally built named RBF kernels with valid known-PSD
+parameters and construction hooks matching the current methods on
+`KernelClfMixin` and `KernGDWD`. A reused CV kernel also
 requires the recorded construction provenance and unchanged preparation methods.
 Caller-supplied `K` or eigenpairs, precomputed and callable kernels, overridden
 construction methods and explicit backend choices
@@ -1024,7 +1025,8 @@ model = KernGDWD(
 ```
 
 Direct computation requires the named `'rbf'` kernel,
-the package's original construction hooks, and `kernel_kws` containing only
+construction hooks matching the current methods on `KernelClfMixin` and
+`KernGDWD`, and `kernel_kws` containing only
 `gamma` or no entries. Gamma must be finite and nonnegative; `None` keeps
 `1 / n_features`. It supports public kernel fits with
 validated float64 dense or CSR features. Other kernel families,

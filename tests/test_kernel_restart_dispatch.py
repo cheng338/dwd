@@ -9,6 +9,7 @@ import numpy as np
 import dwd
 import dwd._kernel_recovery as recovery_module
 from dwd.gen_kern_dwd import KernGDWD
+from dwd.kernel_utils import KernelClfMixin
 from dwd._kernel_recovery import (ConstrainedSolveFailure, MMRecoveryExhausted,
                                   solve_with_spectral_restart)
 
@@ -312,6 +313,24 @@ class TestMockedPublicFit(unittest.TestCase):
         self.assertEqual(self.kernel.call_count, 0)
         self.assertIs(model._cv_K, cached)
         self.assertIs(self.solve.call_args_list[0].args[0], cached)
+
+    def test_direct_cache_and_restart_compare_current_class_methods(self):
+        for owner, name in ((KernelClfMixin, "_compute_kernel"),
+                            (KernGDWD, "_compute_training_kernel"),
+                            (KernGDWD, "_known_psd_kernel")):
+            original = getattr(owner, name)
+
+            def forward(estimator, *args, **kwargs):
+                return original(estimator, *args, **kwargs)
+
+            with self.subTest(method=name), patch.object(owner, name, forward):
+                model = self.model(rbf_computation="direct").cv_init(self.X)
+                self.assertEqual(model.kernel_computation_, "direct_v1")
+                self.solve.reset_mock()
+                self.solve.side_effect = [failure(), result()]
+                model.fit(self.X, self.y)
+                self.assertEqual(self.solve.call_count, 2)
+                self.assertIs(self.solve.call_args_list[0].args[0], model._cv_K)
 
     def test_overridden_cache_provenance_never_authorizes_restart(self):
         class CustomCacheInit(KernGDWD):
