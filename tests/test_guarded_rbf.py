@@ -6,11 +6,12 @@ import pickle
 import unittest
 from fractions import Fraction
 from decimal import Decimal, localcontext
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from scipy.sparse import csr_matrix, csr_array
 import sklearn.metrics.pairwise as pw
+import sklearn.utils.extmath as extmath
 from threadpoolctl import threadpool_limits
 from sklearn.utils.extmath import row_norms
 from dwd.gen_kern_dwd import KernGDWD
@@ -43,58 +44,81 @@ def fit(X,y,**kwargs):
                     initialization='zero',stopping='fixed',max_iter=5,random_state=7,**kwargs).fit(X,y)
 
 
-def shifted_model_and_query():
+class InheritedKernGDWD(KernGDWD):
+    """Use the inherited guarded sklearn route without overriding an evaluator."""
+
+
+def shifted_model_and_query(estimator=KernGDWD):
     origin = float(2**40)
     train = (origin + np.array([0., 1., 4., 5.]))[:, None]
     query = (origin + np.array([2., 3.]))[:, None]
-    model = KernGDWD(kernel='rbf', kernel_kws={'gamma': .5}, lambd=.01,
-                     stopping='fixed', max_iter=20, random_state=7)
+    model = estimator(kernel='rbf', kernel_kws={'gamma': .5}, lambd=.01,
+                      stopping='fixed', max_iter=20, random_state=7)
     return model.fit(train, [-1, -1, 1, 1]), query
 
 
+def assert_shifted_predictions(model, query, expected):
+    for batch in (None, 1):
+        scores = model.decision_function(query, prediction_batch_size=batch)
+        np.testing.assert_allclose(scores, expected, rtol=1e-13, atol=1e-14)
+    np.testing.assert_array_equal(model.predict(query), [-1, 1])
+
+
 class GuardedRBFTests(unittest.TestCase):
-    def test_fitted_norm_sum_scores_survive_a_pairwise_wrapper(self):
-        model, query = shifted_model_and_query()
-        self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
-        expected = model.decision_function(query)
-        np.testing.assert_array_equal(model.predict(query), [-1, 1])
-
-        for mode in ('guarded_norm_sum_rel_v2', 'guarded_norm_sum_rel_v1'):
-            model.kernel_computation_ = mode
-            restored = pickle.loads(pickle.dumps(model))
-            for reload_sources in (False, True):
-                with self.subTest(mode=mode, reload_sources=reload_sources):
-                    try:
-                        with patch.object(ku, 'pairwise_kernels', wraps=ku.pairwise_kernels) as wrapper:
-                            if reload_sources:
+    def test_fitted_guarded_replay_ignores_unrelated_hooks(self):
+        cases = (
+            (KernGDWD, 'norm_sum', ((ku, 'pairwise_kernels'),)),
+            (InheritedKernGDWD, 'sklearn',
+             ((_rbf, 'norm_sum_rbf'), (_rbf, '_norm_sum_rbf_with_norms'), (_rbf, 'row_norms'),
+              (pw, 'pairwise_kernels'), (pw, 'rbf_kernel'), (extmath, 'row_norms'))),
+        )
+        for estimator, family, hooks in cases:
+            model, query = shifted_model_and_query(estimator)
+            self.assertEqual(model.kernel_computation_, f'guarded_{family}_rel_v2')
+            expected = model.decision_function(query)
+            for version in ('v1', 'v2'):
+                model.kernel_computation_ = f'guarded_{family}_rel_{version}'
+                restored = pickle.loads(pickle.dumps(model))
+                for owner, name in hooks:
+                    with self.subTest(mode=model.kernel_computation_, owner=owner.__name__, hook=name):
+                        try:
+                            with patch.object(owner, name, wraps=getattr(owner, name)) as unused:
+                                assert_shifted_predictions(restored, query, expected)
                                 importlib.reload(pn)
-                            for batch in (None, 1):
-                                actual = restored.decision_function(query, prediction_batch_size=batch)
-                                np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-14)
-                            np.testing.assert_array_equal(restored.predict(query), [-1, 1])
-                            wrapper.assert_not_called()
-                    finally:
-                        if reload_sources:
+                                assert_shifted_predictions(restored, query, expected)
+                                unused.assert_not_called()
+                        finally:
                             importlib.reload(pn)
 
-    def test_restoring_norm_sum_hooks_restores_corrected_predictions(self):
-        model, query = shifted_model_and_query()
-        expected = model.decision_function(query)
-        for hook in ('row_norms', 'norm_sum_rbf', '_norm_sum_rbf_with_norms'):
-            with self.subTest(hook=hook):
-                try:
-                    with patch.object(ku, 'pairwise_kernels', wraps=ku.pairwise_kernels) as dispatcher:
-                        with patch.object(_rbf, hook, wraps=getattr(_rbf, hook)) as custom:
-                            importlib.reload(pn)
-                            model.decision_function(query, prediction_batch_size=None)
-                            custom.assert_called()
-                        for batch in (None, 1):
-                            actual = model.decision_function(query, prediction_batch_size=batch)
-                            np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-14)
-                        np.testing.assert_array_equal(model.predict(query), [-1, 1])
-                        dispatcher.assert_not_called()
-                finally:
-                    importlib.reload(pn)
+    def test_restoring_fallback_hooks_restores_guarded_predictions(self):
+        cases = (
+            (KernGDWD, (ku, 'pairwise_kernels'),
+             ((_rbf, 'row_norms'), (_rbf, 'norm_sum_rbf'), (_rbf, '_norm_sum_rbf_with_norms'))),
+            (InheritedKernGDWD, (_rbf, 'norm_sum_rbf'),
+             ((ku, 'pairwise_kernels'), (pw, 'row_norms'), (pw, 'euclidean_distances'),
+              (pw, 'check_pairwise_arrays'), (pw.PAIRWISE_KERNEL_FUNCTIONS, 'rbf'))),
+        )
+        for estimator, (other, other_name), hooks in cases:
+            model, query = shifted_model_and_query(estimator)
+            expected = model.decision_function(query)
+            for owner, name in hooks:
+                with self.subTest(estimator=estimator.__name__, hook=name):
+                    try:
+                        with patch.object(other, other_name, wraps=getattr(other, other_name)) as unused:
+                            if isinstance(owner, dict):
+                                used = Mock(wraps=owner[name])
+                                replacement = patch.dict(owner, {name: used})
+                            else:
+                                used = Mock(wraps=getattr(owner, name))
+                                replacement = patch.object(owner, name, used)
+                            with replacement:
+                                importlib.reload(pn)
+                                model.decision_function(query, prediction_batch_size=None)
+                                used.assert_called()
+                            assert_shifted_predictions(model, query, expected)
+                            unused.assert_not_called()
+                    finally:
+                        importlib.reload(pn)
 
     def test_integrated_fitted_cache_hook_and_error_policy_lifecycle(self):
         records=[]

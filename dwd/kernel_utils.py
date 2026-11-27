@@ -116,9 +116,9 @@ class KernelClfMixin(ExactLabelClassifierMixin):
                      prepare_laplacian_features(X))
             mode = getattr(self, 'kernel_computation_', None)
             if kernel == 'rbf' and mode in _GUARDED_RBF_MODES:
-                from ._prediction_norms import norm_sum_kernel_sources_ok, standard_kernel_sources_ok
-                norm_sum = mode in _GUARDED_NORM_SUM_MODES
-                sources_ok = norm_sum_kernel_sources_ok if norm_sum else standard_kernel_sources_ok
+                from ._prediction_norms import norm_sum_kernel_sources_ok, sklearn_kernel_sources_ok
+                sources_ok = (norm_sum_kernel_sources_ok if mode in _GUARDED_NORM_SUM_MODES
+                              else sklearn_kernel_sources_ok)
                 if sources_ok():
                     return _fitted_guarded_rbf(mode, basis, X,
                                               gamma=(kernel_kws or {}).get('gamma'),

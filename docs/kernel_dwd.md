@@ -982,8 +982,10 @@ corrected, not a comparison with an unevaluated alternative construction.
 Prediction and explicit validation retain the fitted construction, including
 when NumPy error handling is later changed; invalid feature inputs are still
 rejected. A fitted guarded norm-sum model keeps its distance correction when
-the sklearn pairwise dispatcher is wrapped. Replacing the package's norm-sum
-fallback still routes through that replacement. Copied or
+the sklearn pairwise dispatcher is wrapped. A fitted guarded sklearn model
+likewise keeps its distance correction when a separate norm-sum helper is
+wrapped. Replacements on the fitted mode's own fallback path remain observable.
+Copied or
 partitioned queries are not promised bitwise identity because BLAS/batch rounding
 and self-kernel mirroring can differ.
 

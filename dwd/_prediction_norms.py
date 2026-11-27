@@ -79,6 +79,52 @@ def _source_functions_ok():
 _SOURCE_OK = _source_functions_ok()
 
 
+def _sklearn_fallback_hooks():
+    registry = pairwise.PAIRWISE_KERNEL_FUNCTIONS
+    rbf = registry.get('rbf') if type(registry) is dict else None
+    return (ku.pairwise_kernels, rbf, pairwise.euclidean_distances,
+            pairwise.check_pairwise_arrays, pairwise.row_norms)
+
+
+def _check_sklearn_fallback(hooks):
+    # Check the bindings used by pairwise_kernels(metric='rbf'). A defining
+    # module's alias can be replaced independently of the one actually called.
+    definitions = (
+        (_PAIRWISE, pairwise, 'pairwise_kernels'),
+        (_RBF, pairwise, 'rbf_kernel'),
+        (_EUCLIDEAN, pairwise, 'euclidean_distances'),
+        (_CHECK, pairwise, 'check_pairwise_arrays'),
+        (_ROW_NORMS, extmath, 'row_norms'),
+    )
+    resolved = {}
+    verified = all(
+        (_SOURCE_OK and hook is original)
+        or _source_function(hook, module, name, _resolved=resolved)
+        for hook, (original, module, name) in zip(hooks, definitions)
+    )
+    return hooks, verified
+
+
+_SKLEARN_FALLBACK = _check_sklearn_fallback(_sklearn_fallback_hooks())
+
+
+def sklearn_kernel_sources_ok():
+    """Replay a guarded sklearn fit while honoring its actual custom hooks."""
+    global _SKLEARN_FALLBACK
+    current = _sklearn_fallback_hooks()
+    previous, verified = _SKLEARN_FALLBACK
+    if all(live is saved for live, saved in zip(current, previous)):
+        return verified
+    if verified:
+        return False
+    # A custom hook was present at import. Recognize restored originals once,
+    # including plain wrappers that exposed no reference to the wrapped call.
+    restored = _check_sklearn_fallback(current)
+    if restored[1]:
+        _SKLEARN_FALLBACK = restored
+    return restored[1]
+
+
 def _norm_sum_row_bindings():
     """Remember verified row-norm functions that the fallback can call."""
     bindings = (_ROW_NORMS,)
