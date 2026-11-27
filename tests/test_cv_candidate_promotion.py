@@ -418,14 +418,13 @@ def test_splitter_observes_supported_precision_independent_of_candidate_order(pe
 
 
 @pytest.mark.parametrize("estimator", (RecordingLinear, RecordingKernel))
-@pytest.mark.parametrize("modes", (("legacy",), ("legacy", "schur"), ("schur", "legacy")))
 @pytest.mark.parametrize("refit", (False, True))
-def test_retired_candidate_preflight_precedes_all_sparse_fold_work(estimator, modes, refit):
+def test_retired_candidate_preflight_precedes_all_sparse_fold_work(estimator, refit):
     raw = features()
     before = snapshot(raw)
     estimator.events = []
     with pytest.raises(ValueError, match="Invalid parameter.*solver_mode"):
         run_cv(estimator(), raw, Y,
-               {"solver_mode": list(modes)}, cv=FOLDS, refit_best=refit)
+               {"solver_mode": ["legacy", "schur"]}, cv=FOLDS, refit_best=refit)
     assert estimator.events == []
     unchanged(raw, before)

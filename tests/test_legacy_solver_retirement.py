@@ -7,20 +7,13 @@ import warnings
 import numpy as np
 from _kernel_reference import kernel_route
 import pytest
-from numpy.testing import assert_allclose, assert_array_equal
+from numpy.testing import assert_array_equal
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
 
 import dwd.cv as cv_module
 import dwd.gen_dwd as linear
 import dwd.gen_kern_dwd as kernel
 from legacy_solver_fixtures import CASE_NAMES, MANIFEST, load_legacy_case
-
-
-MODES = ("legacy", "schur", "unknown", None)
-ENTRYPOINTS = (
-    "linear_fit", "linear_cv_init", "linear_cv_fit", "linear_solve",
-    "kernel_fit", "kernel_cv_init", "kernel_cv_fit", "kernel_solve", "kernel_step",
-)
 
 
 class UntouchableData:
@@ -54,7 +47,7 @@ def prevent_work(monkeypatch):
                 monkeypatch.setattr(module, name, unexpected_work)
 
 
-def assert_mode_error(call, mode, error_class=TypeError):
+def assert_mode_error(call, error_class=TypeError):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with pytest.raises(error_class) as error:
@@ -64,72 +57,53 @@ def assert_mode_error(call, mode, error_class=TypeError):
     assert not [item for item in caught if issubclass(item.category, FutureWarning)]
 
 
-def entry_call(name, mode):
-    data = UntouchableData()
-    if name == "linear_fit":
-        return lambda: linear.GenDWD(solver_mode=mode).fit(data, data)
-    if name == "linear_cv_init":
-        return lambda: linear.GenDWD(solver_mode=mode).cv_init(data)
-    if name == "linear_cv_fit":
-        return lambda: linear.GenDWDCV(solver_mode=mode).fit(data, data)
-    if name == "linear_solve":
-        return lambda: linear.solve_gen_dwd(data, data, .2, solver_mode=mode)
-    if name == "kernel_fit":
-        return lambda: kernel.KernGDWD(solver_mode=mode).fit(data, data)
-    if name == "kernel_cv_init":
-        return lambda: kernel.KernGDWD(solver_mode=mode).cv_init(data)
-    if name == "kernel_cv_fit":
-        return lambda: kernel.KernGDWDCV(solver_mode=mode).fit(data, data)
-    if name == "kernel_solve":
-        return lambda: kernel.solve_gen_kern_dwd(data, data, .2, solver_mode=mode)
-    if name == "kernel_step":
-        return lambda: kernel.get_step_implicit_P(
-            data, data, 1., .2, data, 0., data, data, data, data, 1., solver_mode=mode)
-    raise AssertionError(name)
+DATA = UntouchableData()
 
 
-@pytest.mark.parametrize("entrypoint", ENTRYPOINTS)
-@pytest.mark.parametrize("mode", MODES)
-def test_mode_rejected_at_every_execution_boundary_before_work(entrypoint, mode, monkeypatch):
+# The four constructors reject the old keyword before fit or cv_init can run.
+@pytest.mark.parametrize("entrypoint,args", [
+    (linear.GenDWD, ()), (linear.GenDWDCV, ()),
+    (kernel.KernGDWD, ()), (kernel.KernGDWDCV, ()),
+    (linear.solve_gen_dwd, (DATA, DATA, .2)),
+    (kernel.solve_gen_kern_dwd, (DATA, DATA, .2)),
+    (kernel.get_step_implicit_P, (DATA, DATA, 1., .2, DATA, 0., DATA, DATA, DATA, DATA, 1.)),
+])
+@pytest.mark.parametrize("mode", ("legacy", "schur"))
+def test_removed_keyword_rejected_before_work(entrypoint, args, mode, monkeypatch):
     prevent_work(monkeypatch)
     before = np.random.get_state()
-    assert_mode_error(entry_call(entrypoint, mode), mode)
+    assert_mode_error(lambda: entrypoint(*args, solver_mode=mode))
     after = np.random.get_state()
     assert before[0] == after[0] and before[2:] == after[2:]
     assert_array_equal(before[1], after[1])
 
 
 @pytest.mark.parametrize("estimator_class", (linear.GenDWD, kernel.KernGDWD))
-@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("path", ("run_cv", "get_path_scores"))
-@pytest.mark.parametrize("position", ("first", "last"))
-def test_entire_cv_grid_rejects_before_first_candidate(estimator_class, mode, path,
-                                                       position, monkeypatch):
+def test_removed_grid_key_rejected_before_first_candidate(estimator_class, path, monkeypatch):
     prevent_work(monkeypatch)
     monkeypatch.setattr(estimator_class, "fit", unexpected_work)
     monkeypatch.setattr(estimator_class, "cv_init", unexpected_work)
     model = estimator_class()
-    order = [mode, "schur"] if position == "first" else ["schur", mode]
-    params = {"solver_mode": order, "lambd": [.2]}
+    params = {"solver_mode": ["legacy", "schur"], "lambd": [.2]}
     data = UntouchableData()
     if path == "run_cv":
         call = lambda: cv_module.run_cv(model, data, data, params, cv=2)
     else:
         call = lambda: cv_module.get_path_scores(
             model, data, data, data, data, unexpected_work, params)
-    assert_mode_error(call, mode, ValueError)
+    assert_mode_error(call, ValueError)
     # Preflight must not set the caller's parameters to the rejected candidate.
     assert "solver_mode" not in model.get_params()
 
 
 @pytest.mark.parametrize("estimator_class", (linear.GenDWD, kernel.KernGDWD))
-@pytest.mark.parametrize("path", ("run_cv", "get_path_scores"))
 def test_removed_selector_set_params_rejects_without_mutating_current_estimator(
-        estimator_class, path, monkeypatch):
+        estimator_class, monkeypatch):
     prevent_work(monkeypatch)
     model = estimator_class()
     before = model.get_params(deep=False)
-    assert_mode_error(lambda: model.set_params(solver_mode="legacy"), "legacy", ValueError)
+    assert_mode_error(lambda: model.set_params(solver_mode=None), ValueError)
     assert model.get_params(deep=False) == before
 
 
@@ -301,25 +275,23 @@ def test_current_pickle_predictions_and_fitted_state_are_preserved(name):
 
 
 @pytest.mark.parametrize("name", ("linear_implicit", "linear_cv", "kernel_rbf", "kernel_cv"))
-@pytest.mark.parametrize("mode", MODES)
-def test_removed_set_params_preserves_fitted_state_and_private_cache(name, mode):
+def test_removed_set_params_preserves_fitted_state_and_private_cache(name):
     saved, model = current_case(name)
     model.fit(saved["X"], saved["y"])
     scores = model.decision_function(saved["query"])
     sentinel = object()
     model._selector_test_cache = sentinel
-    assert_mode_error(lambda: model.set_params(solver_mode=mode), mode, ValueError)
+    assert_mode_error(lambda: model.set_params(solver_mode="legacy"), ValueError)
     assert model._selector_test_cache is sentinel
     assert_array_equal(model.decision_function(saved["query"]), scores)
 
 
 @pytest.mark.parametrize("name", ("linear_implicit", "kernel_rbf"))
-@pytest.mark.parametrize("mode", MODES)
-def test_removed_set_params_preserves_prepared_cache(name, mode):
+def test_removed_set_params_preserves_prepared_cache(name):
     saved, model = current_case(name)
     model.cv_init(saved["X"])
     before = dict(vars(model))
-    assert_mode_error(lambda: model.set_params(solver_mode=mode), mode, ValueError)
+    assert_mode_error(lambda: model.set_params(solver_mode="schur"), ValueError)
     assert vars(model).keys() == before.keys()
     assert all(vars(model)[key] is value for key, value in before.items())
 

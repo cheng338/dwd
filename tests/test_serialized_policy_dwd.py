@@ -17,13 +17,10 @@ Same saved-model state/readout checks and discrete policy/label checks remain
 exact. These reporting comparisons do not alter solver acceptance criteria.
 """
 import copy
-import hashlib
 import inspect
 import io
 import itertools
-import json
 import pickle
-from pathlib import Path
 from unittest.mock import patch
 
 import joblib
@@ -33,6 +30,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from scipy.sparse import csr_matrix
 from sklearn.base import clone
 from sklearn.metrics.pairwise import rbf_kernel
+from legacy_solver_fixtures import load_legacy_case
 
 from dwd import _kernel_solver as solver
 from dwd.gen_dwd import GenDWD, GenDWDCV
@@ -53,8 +51,6 @@ X = np.array([[-1., 0.], [-.5, .5], [0., -.5], [.5, .25],
 Y = np.array([-3, 7, -3, 7, -3, 7, -3, 7])
 Q = np.array([[.125, -.25], [.75, .375], [-.5, 0.]])
 VY = np.array([-3, 7, -3])
-FIXTURE_SHA = '904f7f707acfcbb865d5f3a54e191c025d3936198015bbc544442c311318581f'
-MANIFEST_SHA = '2e25ea114857eb2e078bd0ce57223832dc6c01bcc4cc38705be6884dfc9eb841'
 RTOL, ATOL = 2e-11, 2e-12
 
 
@@ -389,27 +385,9 @@ def test_optional_cvxpy_classes_are_outside_missing_kernel_policy_migration():
         assert not set(FIELDS).intersection(inspect.signature(cls).parameters)
 
 
-def _historical(name):
-    directory = Path(__file__).resolve().parent / 'fixtures'
-    archive, receipt = directory / 'legacy_solver_retirement.npz', directory / 'legacy_solver_retirement.json'
-    assert hashlib.sha256(archive.read_bytes()).hexdigest() == FIXTURE_SHA
-    assert hashlib.sha256(receipt.read_bytes()).hexdigest() == MANIFEST_SHA
-    manifest = json.loads(receipt.read_text(encoding='utf-8'))
-    assert manifest['fixture_sha256'] == FIXTURE_SHA
-    assert manifest['cases'][name]['fitted_solver_mode'] == 'legacy'
-    with np.load(archive, allow_pickle=False) as arrays:
-        raw = arrays[name + '__pickle'].tobytes()
-        assert hashlib.sha256(raw).hexdigest() == manifest['cases'][name]['pickle_sha256']
-        saved = {field: arrays[name + '__' + field].copy()
-                 for field in ('X', 'y', 'query', 'scores', 'labels')}
-    saved['model'] = pickle.loads(raw)
-    assert saved['model'].solver_mode == 'legacy'
-    return saved
-
-
 @pytest.mark.parametrize('name', ['kernel_rbf', 'kernel_precomputed', 'kernel_cv'])
 def test_genuine_historical_state_readout_survives_missing_request_projection(name):
-    saved = _historical(name)
+    saved = load_legacy_case(name)
     model = saved['model']
     query = saved['query']
     scores, labels = model.decision_function(query), model.predict(query)
@@ -434,7 +412,7 @@ def test_genuine_historical_state_readout_survives_missing_request_projection(na
 
 
 def test_current_refit_of_genuine_historical_input_uses_current_missing_defaults():
-    saved = _historical('kernel_rbf')
+    saved = load_legacy_case('kernel_rbf')
     historical = _remove(saved['model'])
     assert not historical._cv_cache_matches(saved['X'])
     parameters = historical.get_params(deep=False)
