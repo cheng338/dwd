@@ -24,6 +24,7 @@ _SPARSE_FEATURES = sparse_features.canonical_sparse_features
 _CHECKED_BASIS = sparse_features.checked_prediction_basis
 _GUARDED_RBF = guarded.guarded_rbf
 _SPARSE_DOT = extmath.safe_sparse_dot
+_BATCHED_RBF_MODES = ('sklearn', 'norm_sum') + ku._GUARDED_RBF_MODES
 
 
 def _source_function(function, module, name, *, _resolved=None):
@@ -127,10 +128,7 @@ def _common_evaluator_helpers_ok(mode):
         or _rbf.safe_sparse_dot is not _SPARSE_DOT
     ):
         return False
-    if mode in (
-        'guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
-        'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2',
-    ) and (
+    if mode in ku._GUARDED_RBF_MODES and (
         not _GUARDED_SOURCE_OK
         or guarded.guarded_rbf is not _GUARDED_RBF
         or guarded.row_norms is not _ROW_NORMS
@@ -319,10 +317,7 @@ def prepare_norm_kernel(estimator, query, original_query, *, _validated_query=No
     if getattr(estimator, 'kernel_', estimator.kernel) != 'rbf':
         return None
     mode = getattr(estimator, 'kernel_computation_', 'sklearn')
-    if mode not in (
-        'sklearn', 'norm_sum', 'guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
-        'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2',
-    ):
+    if mode not in _BATCHED_RBF_MODES:
         return None
     if not _common_evaluator_helpers_ok(mode):
         return None
@@ -336,20 +331,7 @@ def prepare_norm_kernel(estimator, query, original_query, *, _validated_query=No
     )
     if not dense and not _canonical_csr_inputs(train, query, original_query):
         return None
-    if (
-        ku.pairwise_kernels is not _PAIRWISE
-        or pairwise.pairwise_kernels is not _PAIRWISE
-        or extmath.row_norms is not _ROW_NORMS
-        or pairwise.row_norms is not _ROW_NORMS
-        or _rbf.row_norms is not _ROW_NORMS
-        or _rbf.norm_sum_rbf is not _NORM_SUM
-        or _rbf._norm_sum_rbf_with_norms is not _SUM_WITH_NORMS
-        or pairwise.rbf_kernel is not _RBF
-        or pairwise.euclidean_distances is not _EUCLIDEAN
-        or pairwise.check_pairwise_arrays is not _CHECK
-        or type(pairwise.PAIRWISE_KERNEL_FUNCTIONS) is not dict
-        or pairwise.PAIRWISE_KERNEL_FUNCTIONS.get('rbf') is not _RBF
-    ):
+    if not standard_kernel_sources_ok():
         return None
     kws = getattr(estimator, 'kernel_kws_', estimator.kernel_kws)
     if kws is not None and (type(kws) is not dict or set(kws) - {'gamma'}):
@@ -395,21 +377,8 @@ def prepare_norm_kernel(estimator, query, original_query, *, _validated_query=No
                 validated_pair[0], batch, gamma=gamma, x_norm=norms,
                 mode='norm_sum', preserve_errors=True,
             )
-        if mode in (
-            'guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
-            'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2',
-        ):
-            from ._guarded_rbf import guarded_rbf
-            if mode in ('guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2'):
-                return guarded_rbf(
-                    train, batch, gamma=gamma, x_norm=norms,
-                    mode='norm_sum' if mode == 'guarded_norm_sum_rel_v2' else 'sklearn',
-                    preserve_errors=True,
-                )
-            return guarded_rbf(
-                train, batch, gamma=gamma, x_norm=norms,
-                mode='norm_sum' if mode == 'guarded_norm_sum_rel_v1' else 'sklearn',
-            )
+        if mode in ku._GUARDED_RBF_MODES:
+            return ku._fitted_guarded_rbf(mode, train, batch, gamma=gamma, x_norm=norms)
         if mode == 'norm_sum':
             return _SUM_WITH_NORMS(train, batch, gamma=gamma, x_norm=norms)
         checked_train, checked_query = _CHECK(train, batch)

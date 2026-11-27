@@ -12,6 +12,18 @@ from dwd._sparse_features import (canonical_sparse_features, promote_sparse_feat
                                   promote_kernel_query, prepare_laplacian_features)
 
 _PREDICTION_BATCH_DEFAULT = object()
+_GUARDED_RBF_V2 = ('guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2')
+_GUARDED_RBF_MODES = ('guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1') + _GUARDED_RBF_V2
+_GUARDED_NORM_SUM_MODES = ('guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')
+
+
+def _fitted_guarded_rbf(policy, basis, query, **kwargs):
+    """Replay the recorded arithmetic for either scalar or batched prediction."""
+    from ._guarded_rbf import guarded_rbf
+    mode = 'norm_sum' if policy in _GUARDED_NORM_SUM_MODES else 'sklearn'
+    if policy in _GUARDED_RBF_V2:
+        kwargs['preserve_errors'] = True
+    return guarded_rbf(basis, query, mode=mode, **kwargs)
 
 
 class KernelClfMixin(ExactLabelClassifierMixin):
@@ -103,22 +115,15 @@ class KernelClfMixin(ExactLabelClassifierMixin):
                 X = (basis if X is self._Xfit else
                      prepare_laplacian_features(X))
             mode = getattr(self, 'kernel_computation_', None)
-            if kernel == 'rbf' and mode in ('guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
-                                          'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2'):
+            if kernel == 'rbf' and mode in _GUARDED_RBF_MODES:
                 from ._prediction_norms import norm_sum_kernel_sources_ok, standard_kernel_sources_ok
-                norm_sum = mode in ('guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')
+                norm_sum = mode in _GUARDED_NORM_SUM_MODES
                 sources_ok = norm_sum_kernel_sources_ok if norm_sum else standard_kernel_sources_ok
                 if sources_ok():
-                    from ._guarded_rbf import guarded_rbf
-                    if mode in ('guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2'):
-                        return guarded_rbf(basis, X, gamma=(kernel_kws or {}).get('gamma'),
-                                           mode='norm_sum' if norm_sum else 'sklearn',
-                                           self_kernel=X is basis, preserve_errors=True)
-                    return guarded_rbf(basis, X, gamma=(kernel_kws or {}).get('gamma'),
-                                       mode='norm_sum' if norm_sum else 'sklearn',
-                                       self_kernel=X is basis)
-            if (kernel == 'rbf' and
-                    mode in ('norm_sum', 'guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')):
+                    return _fitted_guarded_rbf(mode, basis, X,
+                                              gamma=(kernel_kws or {}).get('gamma'),
+                                              self_kernel=X is basis)
+            if kernel == 'rbf' and (mode == 'norm_sum' or mode in _GUARDED_NORM_SUM_MODES):
                 from ._rbf import norm_sum_rbf
                 return norm_sum_rbf(
                     basis, X, gamma=(kernel_kws or {}).get('gamma'),

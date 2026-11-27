@@ -13,7 +13,7 @@ from dwd._validation import (_MixedTemporalObservations, _comparison_labels, _la
 
 from dwd.utils import pm1, parameters_equal
 from dwd.gen_dwd import V, V_grad
-from dwd.kernel_utils import KernelClfMixin, _PREDICTION_BATCH_DEFAULT
+from dwd.kernel_utils import KernelClfMixin, _GUARDED_RBF_MODES, _PREDICTION_BATCH_DEFAULT
 from dwd.cv import run_cv, _validate_dwd_candidate_parameters
 from dwd._eigen import validated_eigh
 from dwd._fit_state import fit_with_cleanup
@@ -759,8 +759,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             return False
         cached_policy = getattr(self, '_cv_kernel_computation', None)
         if requested == 'standard' and isinstance(self.kernel, str) and self.kernel == 'rbf':
-            guarded_cache = cached_policy in ('guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',
-                                             'guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2')
+            guarded_cache = cached_policy in _GUARDED_RBF_MODES
             generation = getattr(self, '_cv_rbf_generation', None)
             # A prior generation may contain unguarded geometry selected by
             # error state or scalar type. New fitting rebuilds that preparation;
