@@ -64,14 +64,21 @@ class DirectRBFValidationReuseTests(unittest.TestCase):
 
     def assert_same_error(self, model, query, batch=2):
         errors = []
-        for estimator in (_reference(model), model):
+        reference = _reference(model)
+        for estimator in (reference, model):
             try:
                 estimator.decision_function(query, prediction_batch_size=batch)
             except Exception as error:
                 errors.append((type(error), str(error)))
             else:
                 self.fail('Expected an exception')
-        self.assertEqual(errors[0], errors[1])
+        reference_type, reference_message = errors[0]
+        # sklearn names the estimator in its feature-count error. The reference
+        # deliberately uses a subclass to exercise the per-batch path.
+        expected_message = reference_message.replace(
+            f', but {type(reference).__name__} is expecting ',
+            f', but {type(model).__name__} is expecting ', 1)
+        self.assertEqual((reference_type, expected_message), errors[1])
 
     def test_dense_csr_and_batch_parity(self):
         for sparse_basis in (False, True):

@@ -158,6 +158,8 @@ def _expanded_row(K, alpha, b, sparse, index, split_alpha=None):
 
 _NATIVE_REPORTING_HOOKS = (_finish_row, _finish_score, _exact_row,
                            _zero_has_exact_products, _round_to_nearest_now, _expanded_row)
+_WIDE_SCALAR_ROWS = tuple((f.__name__, f, f.__code__)
+                          for f in (_row_data, _expanded_row, _finish_row, _finish_score))
 
 
 def _expanded_dense_rows(K, alpha, b, indices, split_alpha, output, exact_used,
@@ -396,3 +398,6 @@ def adaptive_kernel_affine(K, alpha, b):
 
 def compensated_kernel_affine(K, alpha, b):
     return affine_scores(K, alpha, b, policy='compensated')
+
+
+_THREADED_AFFINE_BINDINGS = (('affine_scores', affine_scores, affine_scores.__code__),)

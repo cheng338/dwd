@@ -1,46 +1,17 @@
-import matplotlib.pyplot as plt
 import numpy as np
 
+__all__ = ["ABLine2D", "clf2D_slope_intercept", "get_mesh_grid"]
 
-class ABLine2D(plt.Line2D):
-    """
-    Draw a line based on its slope and y-intercept. Additional arguments are
-    passed to the <matplotlib.lines.Line2D> constructor.
 
-    from https://stackoverflow.com/questions/7941226/how-to-add-line-based-on-slope-and-intercept-in-matplotlib
-    """
+def __getattr__(name):
+    if name == "ABLine2D":
+        from ._abline import ABLine2D
+        return ABLine2D
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    def __init__(self, slope, intercept, *args, **kwargs):
 
-        # get current axes if user has not specified them
-        if'axes' not in kwargs.keys():
-            kwargs.update({'axes': plt.gca()})
-        ax = kwargs['axes']
-
-#         # if unspecified, get the current line color from the axes
-#         if not ('color' in kwargs or 'c' in kwargs):
-#             kwargs.update({'color':ax._get_lines.color_cycle.next()})
-
-        # init the line, add it to the axes
-        super(ABLine2D, self).__init__([], [], *args, **kwargs)
-        self._slope = slope
-        self._intercept = intercept
-        ax.add_line(self)
-
-        # cache the renderer, draw the line for the first time
-        ax.figure.canvas.draw()
-        self._update_lim(None)
-
-        # connect to axis callbacks
-        self.axes.callbacks.connect('xlim_changed', self._update_lim)
-        self.axes.callbacks.connect('ylim_changed', self._update_lim)
-
-    def _update_lim(self, event):
-        """ called whenever axis x/y limits change """
-        x = np.array(self.axes.get_xbound())
-        y = (self._slope * x) + self._intercept
-        self.set_data(x, y)
-        self.axes.draw_artist(self)
+def __dir__():
+    return sorted(set(globals()).union(__all__))
 
 
 def clf2D_slope_intercept(coef=None, intercept=None, clf=None):

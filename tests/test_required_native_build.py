@@ -8,6 +8,7 @@ checks that built native and portable wheels load and use their intended routes.
 from pathlib import Path
 import importlib
 import inspect
+import logging
 import runpy
 import subprocess
 import platform
@@ -145,7 +146,7 @@ def test_zero_requests_portable_without_native_wheel_options(load_setup):
 
 
 def test_portable_run_does_not_invoke_compilation_even_with_explicit_zig(
-    load_setup, monkeypatch,
+    load_setup, monkeypatch, caplog,
 ):
     loaded = load_setup("0")
     command = build_command(loaded)
@@ -156,7 +157,9 @@ def test_portable_run_does_not_invoke_compilation_even_with_explicit_zig(
 
     monkeypatch.setattr(command, "build_extensions", unexpected)
     monkeypatch.setattr(subprocess, "run", unexpected)
-    command.run()
+    with caplog.at_level(logging.INFO):
+        command.run()
+    assert 'DWD_BUILD_ACCEL=0' not in caplog.text
 
 
 @pytest.mark.parametrize("mode", [None, "1"])
@@ -380,7 +383,7 @@ def test_final_output_guard_does_not_require_outputs_during_dry_run(
 
 @pytest.mark.parametrize("kind", ["compile", "link", "msvc-platform", "missing-zig", "zig-exit"])
 def test_final_output_guard_preserves_the_original_build_exception(
-    load_setup, monkeypatch, tmp_path, kind,
+    load_setup, monkeypatch, tmp_path, kind, caplog,
 ):
     loaded = load_setup()
     command = finalized_command(loaded, tmp_path)
@@ -403,9 +406,10 @@ def test_final_output_guard_preserves_the_original_build_exception(
 
     monkeypatch.setattr(SetuptoolsBuildExt, "run", failed_super_run)
     monkeypatch.setattr(command, "get_ext_fullpath", unexpected_output_lookup)
-    with pytest.raises(type(failure)) as caught:
+    with caplog.at_level(logging.INFO), pytest.raises(type(failure)) as caught:
         command.run()
     assert caught.value is failure
+    assert sum('DWD_BUILD_ACCEL=0' in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize('version', [(3, 11), (3, 13)])

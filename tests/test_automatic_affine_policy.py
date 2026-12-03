@@ -15,6 +15,7 @@ from _search_resources import single_worker_search_parent
 
 from dwd.gen_kern_dwd import KernGDWD, KernGDWDCV
 from _kernel_reference import kernel_route
+from _kernel_cache_observer import assert_no_training_kernel_calls
 from dwd.cv import run_cv
 
 class AutomaticAffinePolicyTests(unittest.TestCase):
@@ -119,7 +120,7 @@ class AutomaticAffinePolicyTests(unittest.TestCase):
         obj = self.model().cv_init(self.X)
         self.assertEqual(obj._cv_affine_computation, 'joint')
         self.assertTrue(obj._cv_cache_matches(self.X))
-        with patch.object(obj, '_compute_training_kernel', side_effect=AssertionError('cache expected')):
+        with assert_no_training_kernel_calls():
             obj.fit(self.X, self.y)
         self.assertEqual(obj.affine_computation_, 'joint')
         obj.set_params(affine_computation='joint')

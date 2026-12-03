@@ -1,4 +1,5 @@
 """Build the optional strict-arithmetic accelerators and the portable package."""
+import logging
 import os
 import platform
 from pathlib import Path
@@ -12,6 +13,12 @@ from setuptools.command.build_ext import build_ext
 
 class StrictBuildExt(build_ext):
     def run(self):
+        if self.extensions:
+            self.announce(
+                'Building DWD with native helpers. To choose a portable DWD build, '
+                'set DWD_BUILD_ACCEL=0 before a fresh source build.',
+                level=logging.INFO,
+            )
         super().run()
         if not self.dry_run:
             for extension in self.extensions:

@@ -19,7 +19,6 @@ except ImportError:
         from joblib.externals import cloudpickle
     except ImportError:
         cloudpickle = None
-from joblib.externals.loky import reusable_executor
 import numpy as np
 import psutil
 import pytest
@@ -639,6 +638,8 @@ def _worker_predict(model, query, directory):
 
 
 def _close_own_executor():
+    from joblib.externals.loky import reusable_executor
+
     executor = reusable_executor._executor
     if executor is not None:
         executor.shutdown(wait=True, kill_workers=False)

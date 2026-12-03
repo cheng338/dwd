@@ -10,6 +10,7 @@ from sklearn.exceptions import NotFittedError
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_is_fitted
+from _kernel_cache_observer import assert_no_training_kernel_calls
 
 from dwd.gen_dwd import GenDWD
 from dwd.gen_kern_dwd import KernGDWD, KernGDWDCV
@@ -40,7 +41,7 @@ def assert_unfitted(model, query):
 
 @pytest.mark.parametrize('backend', ['auto', 'cholesky', 'spectral', 'lbfgs'])
 @pytest.mark.parametrize('kind', ['linear', 'rbf', 'precomputed', 'sparse', 'rank_deficient'])
-def test_prepare_fit_prepare_refit(kind, backend, monkeypatch):
+def test_prepare_fit_prepare_refit(kind, backend):
     model, data, labels = make_case(kind, backend)
     assert_unfitted(model, data)
     params = model.get_params(deep=False).copy()
@@ -56,10 +57,7 @@ def test_prepare_fit_prepare_refit(kind, backend, monkeypatch):
     assert_unfitted(clone(model), data)
     model.cv_init(data)
     assert_unfitted(model, data)
-    with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise AssertionError('prepared cache rebuilt')
-        patch.setattr(model, '_compute_training_kernel', fail)
+    with assert_no_training_kernel_calls():
         model.fit(data, labels)
     check_is_fitted(model)
     np.testing.assert_allclose(model.decision_function(data), scores, rtol=1e-10, atol=1e-12)

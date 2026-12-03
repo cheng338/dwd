@@ -37,6 +37,36 @@ The optional SOCP classifier uses a different constrained linear formulation and
 parameter `C`. Passing a Gram matrix as ordinary linear features changes the
 regularization geometry; it is not an equivalent kernel SOCP conversion.
 
+### Choosing `lambd` for a Gaussian kernel
+
+With `kernel='rbf'`, the default `q=1` and `lambd=1`, and unequal binary
+training class counts, **every exact optimum predicts the training-majority
+class for every query**. Scores can still vary and rank observations within
+that single predicted class. This result uses the unweighted mean loss, free
+intercept, and Gaussian kernel `K(x, z) = exp(-gamma * ||x - z||²)`. The standalone
+`KernGDWD()` constructor selects a linear kernel. Equal class counts also
+fall outside the guarantee.
+
+To see why, write `a_i = -V_1'(y_i f(x_i))`. Each weight lies in `(0, 1]`.
+At an optimum, stationarity of the intercept gives both classes the same
+total weight `T`, at most the number of minority rows. Some majority row
+therefore has weight below one, which for this loss means its signed margin
+exceeds 1/2. Stationarity of the kernel function gives
+`f(x) - b = sum_i y_i a_i K(x_i, x) / (2 n)`, where `n` is the training
+size and `lambd=1`. Since each Gaussian kernel value lies in `[0, 1]`, the
+positive and negative class sums before subtraction each lie in `[0, T]`.
+Any two scores thus differ by at most `T/n < 1/2`. Every
+query keeps the sign of that majority row.
+
+The default objective-change stopping rule can stop while scores still
+straddle zero. To compare penalties at a common stationarity target, use
+`stopping='optimality'` and inspect `converged_` and `stationarity_residual_`
+for each fit. Select `lambd` and RBF `gamma` by cross-validation on the
+training data, include smaller positive penalties, and fit any scaler within
+each training fold. Check predicted class counts and a metric such as balanced
+accuracy on the validation folds before evaluating the selected model on the
+held-out test data.
+
 ### The free intercept need not be unique
 
 For both generalized linear `GenDWD` and kernel `KernGDWD`, the loss is
@@ -459,6 +489,13 @@ objective stop may or may not satisfy the separate numerical check.
 - `rkhs_gradient_norm_` / `stationarity_residual_`: the maximum RKHS/intercept
   residual above. `stationarity_checked_` records whether it was checked.
   `converged_` / `optimality_met_` reports that residual against `tol`.
+  For eligible dense binary64 kernels, final reporting uses a row bound to
+  identify margins whose loss derivative is exactly −1. Rows near zero or
+  the derivative cutoff retain joint compensated affine scoring and its
+  exact-recovery rules. The first report that loads the native affine scorer
+  evaluates all its margins this way. A second bound can establish that the
+  intercept gradient determines both reported norms and that the quadratic
+  check passes. This bound can also apply on the first report.
 - `gradient_inf_norm_`: retained coefficient-coordinate/intercept gradient
   diagnostic. Its scale depends on the kernel coordinates; it is not substituted
   for the RKHS criterion.
@@ -540,13 +577,48 @@ objective stop may or may not satisfy the separate numerical check.
   finite C for a separate SOCP fit. `C_conversion_finite_` identifies whether the
   conversion is finite; a finite zero conversion still is not a valid SOCP C.
 
+### Compact solver diagnostics
+
+Use `compact_solver_diagnostics_v1` to retain a small report from a fitted
+solver. It reads the supplied dictionary without fitting, scoring, or
+evaluating a certificate.
+
+```python
+from dwd.diagnostics import compact_solver_diagnostics_v1
+
+report = compact_solver_diagnostics_v1(model.diagnostics_)
+```
+
+Version 1 selects backend and timing fields and scalar evidence from the
+`linear_system_diagnostics`, `dual_certificate`, `mm_function_recovery`,
+and `spectral_restart` groups. Its [field table](../dwd/diagnostics.py)
+defines the complete set of paths. Each call builds a fresh dictionary.
+Only fields present in the supplied report can appear. For example, a
+reported `dual_objective_lower_bound` of `None` survives, and a missing
+bound stays absent. Python booleans, integers, floats (including nonfinite
+values), and strings of at most 1,024 characters survive the projection.
+NumPy scalars are unboxed before applying these rules. Arrays, histories,
+unselected keys and empty groups are omitted. Passing `None` or another
+non-dictionary value returns an empty dictionary.
+
+The v1 field paths and scalar selection rules are stable. Changes that
+require a different contract use a new versioned entry point. Callers can
+use v1 with older and partial diagnostic dictionaries.
+
 ### Dense named-linear L-BFGS final reporting
 
 For an ordinary `KernGDWD` with `kernel='linear'` and an explicit
 `backend='lbfgs'`, final reporting uses the represented training features when
 the estimator itself constructs the kernel from its owned dense float64 array.
-The route requires unchanged standard construction methods and kernel builders,
-and no kernel keywords, supplied kernel/eigenbasis or reused CV kernel cache.
+The route requires the estimator's standard construction methods and accepts
+no kernel keywords, supplied kernel/eigenbasis or reused CV kernel cache.
+The ordinary scikit-learn dispatch and recognized argument-forwarding wrappers
+qualify directly. When a dependency binding is unfamiliar, DWD can compare
+the actual training kernel with a full `X @ X.T`
+before using feature-space reporting. This additional matrix product and its
+temporary storage are needed only on the verification path.
+An unused dependency alias can change while the captured training matrix
+still qualifies.
 Subclasses, custom construction, sparse inputs and other kernels or backends
 retain their existing reporting routes. The default `backend='auto'` is
 unchanged. Callbacks and validation restoration remain supported on the
@@ -564,7 +636,7 @@ helper, including erased derivatives or unrepresentable expansion terms, raises
 an error rather than silently reporting convergence.
 
 Optimizer updates, returned coefficients and prediction policies are unchanged.
-Prediction still evaluates the rounded kernel, so this reporting geometry does
+Prediction still evaluates the rounded kernel through the fitted evaluator, so this reporting geometry does
 not promise identical signs under independently evaluated near-boundary query
 formulas. No sparse or general nonlinear feature backend is introduced.
 
@@ -772,6 +844,47 @@ because prediction uses the supplied query kernel rather than training values.
 those values. Older serialized models without these fitted attributes retain
 their historical parameter lookup until refitted.
 
+For a large `KernGDWD(kernel='precomputed')` checkpoint that needs to
+support refits after loading, `dwd.persistence.dump_prepared_kernel`
+uses pickle protocol 5 by default. When the cached Gram matrix from
+`cv_init` is a writable transpose view of the prepared input, the writer
+can store the shared data once. For a square float64 matrix it does this
+starting at 768 rows (4.5 MiB). Smaller matrices and earlier protocols
+use ordinary pickle. Passing `protocol=None` also selects ordinary pickle.
+Keep the prepared matrix stable throughout the write, including in custom
+serialization hooks, so both restored arrays reflect the same snapshot.
+Loading allocates both writable arrays, as with an ordinary in-band pickle.
+Saving that loaded estimator again uses ordinary pickle unless a new
+preparation has recreated the shared view.
+
+```python
+import pickle
+from dwd.persistence import dump_prepared_kernel
+
+with open("prepared.pkl", "wb") as stream:
+    dump_prepared_kernel(model, stream, protocol=5)
+with open("prepared.pkl", "rb") as stream:
+    model = pickle.load(stream)
+```
+
+For a new `KernGDWD(kernel='linear')` fit that constructs its own matrix,
+changing the joblib worker count can change which evaluator computes the
+query kernel. If both job counts select the standard linear kernel, prediction
+uses the requested count. If only the fit-time evaluator can be verified,
+prediction can reuse it within the current worker budget. Otherwise it raises
+before scoring. In that case, predict with the original worker count or refit
+with a matrix callable that implements the intended kernel.
+With ordinary keyword dictionaries, fitted models retain the effective
+worker count even when scikit-learn's keyword filter is unfamiliar. When a
+recognized filter passes or drops kernel options during fitting, prediction
+replays those bindings if the allowlist changes, including at the original
+worker count.
+Custom estimator methods and custom keyword mappings retain their own public
+evaluation behavior. This includes an `OrderedDict` with instance overrides
+and a dictionary with custom key types. A new fit delegates these options to
+the selected evaluator. Earlier fitted models keep their recorded replay
+checks. Refitting recreates the worker metadata under the current rules.
+
 For `KernMD`, copying the feature basis and nested keywords adds work during fit,
 with no new prediction-stage copy. Keyword values must support deep copying;
 if capture fails, the original exception is raised and learned state is cleared,
@@ -788,12 +901,44 @@ without changing its fitted child's parameter. Invalid limits fail before kernel
 construction. Partitioning can change rounding at the last few bits in numerical
 library operations; it does not change the prediction formula.
 
-Completed scores are copied into the result before releasing each temporary
+With the default single worker, completed scores are copied into the result before releasing each temporary
 kernel block. When the package owns those blocks, the previous block no longer
 overlaps the next allocation. This does not free caller-owned precomputed
 matrices or arrays retained by a callable, and single-batch prediction receives
 no such saving. Kernel and scoring arithmetic are unchanged. See the
 [allocation checks and timing limits](../VALIDATION.md#prediction-kernel-block-lifetime-in-local-source).
+
+`KernGDWD` and `KernGDWDCV` accept `prediction_jobs=1` (default) or
+`prediction_jobs=2`. Both `predict` and `decision_function` accept the same
+keyword as a per-call override. The CV wrapper forwards its current limits to
+the fitted child for that call. Older saved estimators default to one worker.
+
+An outer scheduler can use `with dwd.prediction.single_worker_prediction():`
+around calls to fitted estimators or pipelines to reserve parallelism for
+its own tasks. DWD restores the enclosing limit when the context exits.
+
+Two workers can score separate groups of existing batches when an eligible
+stock binary Gaussian fit receives a C-contiguous dense float64 query in its
+original storage. The original batch boundaries, including any partial last
+batch, determine the work on each thread. Each worker writes its own result
+rows. Without at least two batches the call stays serial.
+
+The two-worker path requires one native thread per worker and respects an
+existing outer parallel context. For example, with a fitted Gaussian model:
+
+```python
+from threadpoolctl import threadpool_limits
+
+with threadpool_limits(limits=1):
+    scores = model.decision_function(X, prediction_batch_size=1024, prediction_jobs=2)
+```
+
+The call checks native threading and arithmetic before dispatch. Sparse or
+converted inputs, custom kernels, supported callbacks and unsuitable runtime
+settings use the serial path. Both kernel blocks can occupy memory at once.
+If a worker runs out of memory, the call joins the workers and retries the
+original batches serially. Pool startup, the number and balance of the batches,
+and numerical library threading all affect the timing.
 
 Eligible built-in standard RBF prediction reuses training norms within a batched
 call for supported float64 dense arrays and canonical, native float64 CSR
@@ -804,7 +949,7 @@ unsupported representations and unsuitable arithmetic retain the checked
 fallback. This does not make an unsafe historical fitted basis valid or support
 concurrent mutation of fitted data.
 
-For an exact `KernGDWD` using `kernel_computation_='guarded_norm_sum_rel_v2'`,
+For an exact `KernGDWD` using the guarded norm-first evaluator,
 eligible dense batches also reuse the public call's query validation. The
 query must retain the checked native float64 ndarray storage and C-contiguous
 layout, and each batch must be a contained view of that query. Fresh finite
@@ -973,25 +1118,36 @@ the represented matrix is PSD. Spectrum, exact-factor and negative-quadratic
 checks remain unchanged; no eigenvalue clipping, jitter or relaxed threshold is
 introduced.
 
-New qualified fits record `kernel_self_construction_='norm_first_v1'` and
-`kernel_computation_='guarded_norm_sum_rel_v2'`. The self marker identifies
-construction, not certification. Other guarded routes can record
-`'guarded_sklearn_rel_v2'`; other standard routes record `'sklearn'` or
-`'norm_sum'`. `kernel_symmetry_correction_` records observed asymmetry that was
-corrected, not a comparison with an unevaluated alternative construction.
-Prediction and explicit validation retain the fitted construction, including
-when NumPy error handling is later changed; invalid feature inputs are still
-rejected. A fitted guarded norm-sum model keeps its distance correction when
-the sklearn pairwise dispatcher is wrapped. A fitted guarded sklearn model
-likewise keeps its distance correction when a separate norm-sum helper is
-wrapped. The sklearn fallback honors replacements of its dispatcher, registered
-RBF function, pairwise validator, distance function and row-norm helper. The
-norm-sum fallback honors replacements of its two evaluators and its row-norm
-helper. Copied or partitioned queries are not promised bitwise identity because
-BLAS/batch rounding and self-kernel mirroring can differ.
+For eligible new fits, `kernel='rbf', rbf_computation='standard'` selects
+DWD's guarded Gaussian. With norm-first self construction, the estimator
+records `kernel_self_construction_='norm_first_v1'` and
+`kernel_computation_='owned_guarded_norm_sum_v1'`. Other eligible fits use
+the established sequential addition of the two squared norms and record
+`'owned_guarded_sklearn_v1'`. Both modes use DWD's distance calculation and
+selective coordinate-difference repair. Prediction and validation follow the
+fitted mode. Partitioning queries can affect the low bits of matrix products.
+
+**Migrating a custom RBF evaluator.** Earlier releases could call a replacement
+registered with scikit-learn, including a wrapper installed to record calls.
+For a new fit that needs those values or side effects, pass the function as
+`kernel=my_evaluator`. It receives `(X_train, X_query, **kernel_kws)` and
+returns one row per training observation and one column per query. DWD applies
+its callable-kernel solver checks. Automatic eligibility based on the named
+Gaussian's positive-semidefinite geometry requires the named kernel.
+`rbf_computation='direct'` remains available to evaluate every Gaussian
+distance from coordinate differences.
+
+Deliberate changes to DWD's own evaluator bindings retain their previous
+custom-construction behavior. If DWD delegates to such a hook without cancellation
+repair, it emits a `RuntimeWarning`. The training symmetry and solver checks
+still apply. A custom evaluator is responsible for its accuracy at large offsets.
+When private validation helpers are unavailable, a newly fitted guarded
+Gaussian validates each prediction batch through the public array validator.
 
 Older serialized models, including guarded v1 models, retain their recorded
-construction and arithmetic behavior; refit to use the current correction.
+construction and arithmetic behavior. If a dependency upgrade removes a
+helper required for historical replay, prediction raises a descriptive error.
+Use the original environment for replay or refit to use the current correction.
 The duplicate-training-coordinate exception described above
 requires refitting. New CV preparation records its construction generation;
 older incompatible generations are rebuilt before a new fit, and unversioned
@@ -1053,7 +1209,7 @@ CV caches and resumable checkpoints distinguish the requested computation.
 Loading a new direct model in an older package that lacks `direct_v1` is
 unsupported. Use `rbf_computation='direct'` on `KernGDWDCV`, or
 `kerngdwd__rbf_computation='direct'` on the `make_pipeline` example in the
-[README](../README.md#explicit-parameter-search). The standalone resumable-CV Python
+[parameter search example](choosing_options.md#explicit-parameter-search). The standalone resumable-CV Python
 function accepts a `KernGDWD` configured this way; no separate CLI flag is added.
 
 Eligible built-in direct-RBF prediction validates the retained training basis
@@ -1103,8 +1259,12 @@ Dense rows requiring expanded evaluation are automatically grouped in batches
 of at most eight. Each row retains the same elementwise product arithmetic and
 high-then-low `math.fsum` term order. A conservative 1 MiB allowance sizes the
 product-array batches; it is not a hard cap on temporary memory or process RSS.
-Batch size decreases as the number of training coefficients grows; above 4,096
-coefficients, evaluation remains row by row. Sparse inputs, single-row
+Above 4,096 coefficients, the NumPy batch fits one row. During final reporting,
+qualified dense binary64 inputs can use the [native score tiles](compiled_residual.md)
+to evaluate several of these rows together. At 2,731 through 4,096 coefficients,
+reporting can also parallelize at least 256 selected rows when the selection
+fits within the column count and multiple workers are available. The caller
+publishes these scores in pairs and handles an odd final row. Sparse inputs, single-row
 evaluations and floating dtypes wider than 64 bits also retain the row-wise path.
 If allocation fails, batch arrays are released before retrying row by row, and
 batching is disabled for the rest of that helper call. An allocation failure in
@@ -1243,7 +1403,11 @@ candidate's fold cache. Default CV caches only K and keeps Cholesky;
 explicit spectral
 or L-BFGS CV also prepares eigenpairs for reuse. Unknown kernels may still need
 an eigenvalues-only PSD check at fit time. Cloning clears learned state and does
-not transfer hidden caches.
+not transfer hidden caches. Pickling an explicitly prepared `KernGDWD` saves
+the cached input, Gram matrix and any prepared eigenpairs, so loading can
+restore a large cache. `KernGDWDCV` refits its winner on the full training
+set with a fresh clone. That winner has no fold cache and keeps the fitted
+kernel state it needs to predict.
 
 Generic `run_cv`, `GenDWDCV` and `KernGDWDCV` require finite real numeric scalar
 train/test scorer outputs. Invalid outputs raise before choosing/refitting a
@@ -1670,9 +1834,12 @@ estimator fitted from the original training data.
 
 ### KernelScaler copy modes
 
-`dwd.kernel_utils.KernelScaler` is a separate dense, square-kernel transformer.
-It retains its fitted diagonal normalization and does not automatically run
-inside DWD fitting or prediction. It is not a rectangular query-kernel scaler.
+`dwd.kernel_utils.KernelScaler` scales a dense square matrix using the
+training diagonal on both axes. Both axes must contain the training rows in
+their fitted order. A held-out block can have the same shape and still require
+different row factors. Those factors depend on the held-out rows' self-kernel
+values, which a general query-by-training matrix does not supply. DWD fitting
+and prediction run independently of this transformer.
 
 - Keep `transform(K, copy=True)` (the default) when the original array must be
   preserved. Computation uses a copy, so an overflow refusal leaves the supplied

@@ -12,6 +12,7 @@ import sys
 
 import numpy as np
 import pytest
+from joblib import parallel_config
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.sparse import dia_array
 from sklearn.exceptions import NotFittedError
@@ -338,7 +339,9 @@ def test_unsupported_configuration_delegates_original_objects_without_preconsump
         return self
 
     monkeypatch.setattr(GridSearchCV, 'fit', observe_stock_fit)
-    assert fit_shared_fold_search(search, X, y, **fit_params) is search
+    # A class-level spy replaces the public fit and receives the original arguments.
+    with parallel_config(backend='sequential'):
+        assert fit_shared_fold_search(search, X, y, **fit_params) is search
     assert len(calls) == 1
     actual_search, actual_X, actual_y, params = calls[0]
     assert actual_search is search and actual_X is X and actual_y is y
@@ -354,6 +357,77 @@ def test_unsupported_configuration_delegates_original_objects_without_preconsump
         assert observed.conversions == 0
     elif isinstance(observed, _OnePass):
         assert observed.iterations == 0
+
+
+@pytest.mark.parametrize('gather', ['bare', 'singleton-tuple', 'full-slice', 'take', 'outer'])
+def test_public_search_handles_equivalent_row_gathers(monkeypatch, gather):
+    X, y, folds = _data()
+    folds = [(np.append(train[::-1], train[0]).astype('int32'), test[::-1]) for train, test in folds]
+    stock = _search(folds=folds).fit(X, y)
+    # Translate the index request at DWD's boundary. No private sklearn
+    # function name or particular spelling of its incoming key is required.
+    row_numbers = np.broadcast_to(np.arange(len(X))[:, None], X.shape)
+    native_index = selection._FoldDataset.__getitem__
+    native_take = selection._FoldDataset.take
+    calls = []
+
+    def select(store, selected):
+        rows = selected[:, 0]
+        calls.append(len(rows))
+        if gather == 'take':
+            return native_take(store, rows, axis=0)
+        if gather == 'outer':
+            key = np.ix_(rows, np.arange(X.shape[1]))
+        elif gather == 'full-slice':
+            key = (rows, slice(None))
+        elif gather == 'singleton-tuple':
+            key = (rows,)
+        else:
+            key = rows
+        return native_index(store, key)
+
+    monkeypatch.setattr(selection._FoldDataset, '__getitem__', lambda store, key: select(store, row_numbers[key]))
+    monkeypatch.setattr(selection._FoldDataset, 'take',
+                        lambda store, *args, **kwargs: select(store, row_numbers.take(*args, **kwargs)))
+    result = fit_shared_fold_search(_search(folds=folds), X, y)
+    assert calls and result.shared_fold_info['completed']
+    if gather != 'outer':
+        assert result.shared_fold_info['cache_hits'] > 0
+        assert result.shared_fold_info['borrowed_fits'] == len(folds) * 2
+    _table_equal(result, stock)
+    _predictions_equal(result, stock, X[::-1])
+
+
+def test_fold_store_delegates_other_numpy_selections():
+    X, _, _ = _data()
+    rows = np.array([4, 0, 4, 2], dtype=np.int32)
+    store = selection._FoldDataset(X)
+    token = store[rows]
+    assert store[(rows,)] is store[rows, ...] is store[rows, :X.shape[1]:1] is token
+    assert store.take(rows, axis=-2) is np.take(store, rows, axis=0) is token
+
+    class LastColumn:
+        calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return -1
+
+    last = LastColumn()
+    assert_array_equal(store[rows, :last], X[rows, :-1])
+    assert last.calls == 1
+    for key in ((rows, slice(None, None, -1)), (rows, 1), rows.tolist(), (rows, None)):
+        actual = store[key]
+        assert type(actual) is np.ndarray
+        assert_array_equal(actual, X[key])
+    for key in ((rows, X.shape[1]), np.array([1.25])):
+        with pytest.raises(IndexError):
+            store[key]
+    out = np.empty((len(rows), X.shape[1]))
+    assert store.take(rows, axis=0, out=out) is out
+    assert_array_equal(out, X[rows])
+    assert_array_equal(store.take([-1, len(X)], axis=0, mode='clip'), X.take([-1, len(X)], axis=0, mode='clip'))
+    assert store.info()['cached_subsets'] == 1
 
 
 def test_private_tokens_are_immutable_shape_stable_and_registered():

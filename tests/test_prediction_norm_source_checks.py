@@ -18,6 +18,48 @@ def function_at(filename, name='checked', module='example'):
 
 
 class PredictionNormSourceChecksTests(unittest.TestCase):
+    def test_forwarder_uses_actual_global_or_cell_and_rechecks_without_metadata(self):
+        module = norms.extmath
+        original = module.safe_sparse_dot
+        target = original
+        def closed(*args, **kwargs):
+            return target(*args, **kwargs)
+        namespace = {'target': original}
+        exec('def public(*args, **kwargs): return target(*args, **kwargs)', namespace)
+        public = namespace['public']
+        for function in (closed, public):
+            self.assertTrue(norms._source_function(function, module, 'safe_sparse_dot',
+                                                    _allow_forward=True))
+        public.__wrapped__ = closed.__wrapped__ = original
+        namespace['target'] = public
+        target = public
+        for function in (closed, public):
+            self.assertFalse(norms._source_function(function, module, 'safe_sparse_dot',
+                                                     _allow_forward=True))
+
+    def test_custom_callable_metadata_is_never_evaluated(self):
+        class CustomRBF:
+            @property
+            def __wrapped__(self):
+                raise AssertionError("provenance lookup invoked a user property")
+
+            def __call__(self, *args, **kwargs):
+                return original(*args, **kwargs)
+
+        original = norms.pairwise.rbf_kernel
+        hook = CustomRBF()
+        def forwarded(*args, **kwargs):
+            return hook(*args, **kwargs)
+        forwarded.__wrapped__ = hook
+        for replacement in (hook, forwarded):
+            try:
+                with patch.object(norms.pairwise, 'rbf_kernel', replacement), patch.dict(
+                        norms.pairwise.PAIRWISE_KERNEL_FUNCTIONS, rbf=replacement):
+                    importlib.reload(norms)
+                    self.assertFalse(norms.standard_kernel_sources_ok())
+            finally:
+                importlib.reload(norms)
+
     def test_missing_sklearn_dispatch_bindings_decline_during_initialization(self):
         for name in ('row_norms', 'PAIRWISE_KERNEL_FUNCTIONS'):
             with self.subTest(binding=name):
@@ -101,12 +143,22 @@ class PredictionNormSourceChecksTests(unittest.TestCase):
     def test_only_the_supported_decorator_source_is_allowed(self):
         module=types.SimpleNamespace(__file__=__file__,__name__='example')
         original=function_at(__file__)
-        supported=function_at(norms._param_validation.__file__,name='wrapper',module='decorators')
+        # Use the actual sklearn decorator body with a synthetic wrapped
+        # function. A matching filename alone cannot identify the decorator.
+        metric = norms.pairwise.rbf_kernel
+        if (type(metric) is not types.FunctionType or '__wrapped__' not in vars(metric)
+                or metric.__code__.co_qualname != 'validate_params.<locals>.decorator.<locals>.wrapper'):
+            self.skipTest('The installed sklearn RBF has no such validation decorator.')
+        closure = tuple((lambda: original).__closure__[0] if name == 'func' else cell
+                        for name, cell in zip(metric.__code__.co_freevars, metric.__closure__))
+        supported = types.FunctionType(metric.__code__, metric.__globals__, closure=closure)
         supported=functools.wraps(original)(supported)
         self.assertTrue(norms._source_function(supported,module,'checked'))
         foreign=function_at(Path(__file__).with_name('foreign_wrapper.py'),name='wrapper')
         foreign=functools.wraps(original)(foreign)
         self.assertFalse(norms._source_function(foreign,module,'checked'))
+        same_file = functools.wraps(original)(function_at(__file__, name='wrapper'))
+        self.assertFalse(norms._source_function(same_file, module, 'checked'))
         # An allowed outer decorator cannot hide a foreign inner wrapper.
         supported.__wrapped__=foreign
         self.assertFalse(norms._source_function(supported,module,'checked'))

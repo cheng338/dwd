@@ -7,7 +7,8 @@ from numbers import Real
 from sklearn.base import BaseEstimator
 from sklearn.utils import check_array, check_random_state
 from dwd._validation import (
-    _sorted_class_labels, check_real_X_y, contains_complex, validate_unregularized_design,
+    _binary_class_error, _sorted_class_labels, check_real_X_y, contains_complex,
+    validate_unregularized_design,
 )
 from dwd._sparse_features import promote_sparse_features
 
@@ -121,17 +122,15 @@ class GenDWD(LinearClassifierMixin, BaseEstimator):
         -------
         self : object
         """
-        # TODO: what to do about multi-class
-
-        # formatting
-        # TODO: figure out what we should actually check
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype=np.float64)
 
         self.classes_ = _sorted_class_labels(y)
-        if len(self.classes_) != 2:
-            raise ValueError('GenDWD requires exactly two classes.')
+        classes = self.classes_
+        class_count = len(classes)
+        if class_count != 2:
+            raise _binary_class_error('GenDWD', classes, class_count)
         self.n_features_in_ = X.shape[1]
 
         if P0_eig is None:
@@ -303,8 +302,6 @@ class GenDWDCV(LinearClassifierMixin, BaseEstimator):
         -------
         self : object
         """
-        # formatting
-        # TODO: figure out what we should actually check
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype='numeric')

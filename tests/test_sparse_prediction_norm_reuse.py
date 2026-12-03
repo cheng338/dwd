@@ -234,11 +234,16 @@ class SparsePredictionNormReuseTests(unittest.TestCase):
                         stack.enter_context(patch.object(norms,'prepare_norm_kernel',return_value=None))
                     else:
                         self.assertIsNone(norms.prepare_norm_kernel(model,self.Q,self.Q))
-                    outputs.append(model.decision_function(self.Q))
+                    if mode == 'sklearn':
+                        outputs.append(model.decision_function(self.Q))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'matrix-level callable'):
+                            model.decision_function(self.Q)
+                        outputs.append(None)
                 bases.append(model._Xfit.data.copy()); counts.append(seen[0])
             assert_array_equal(outputs[0],outputs[1])
             assert_array_equal(bases[0],bases[1])
-            self.assertEqual(counts,[5,5])
+            self.assertEqual(counts, [5, 5] if mode == 'sklearn' else [0, 0])
 
     def test_preimport_sparse_wrappers_decline_after_reload(self):
         for name in ('csr_is_canonical','canonical_sparse_features','checked_prediction_basis'):

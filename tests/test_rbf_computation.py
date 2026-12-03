@@ -48,7 +48,7 @@ class RBFComputationTests(unittest.TestCase):
                 np.testing.assert_array_equal(implicit.intercept_, explicit.intercept_)
                 np.testing.assert_array_equal(implicit.decision_function(features), explicit.decision_function(features))
                 implicit.cv_init(features)
-            self.assertEqual(implicit.kernel_computation_, 'guarded_norm_sum_rel_v2')
+            self.assertEqual(implicit.kernel_computation_, 'owned_guarded_norm_sum_v1')
             np.testing.assert_array_equal(implicit._cv_K,
                 guarded_rbf(implicit._cv_X, implicit._cv_X, gamma=.3,
                             mode='norm_sum', self_kernel=True, preserve_errors=True))
@@ -95,7 +95,7 @@ class RBFComputationTests(unittest.TestCase):
         np.testing.assert_array_equal(restored.decision_function(self.X.copy()), expected)
         with patch('dwd._direct_rbf.accurate_rbf', side_effect=AssertionError('Unexpected direct RBF')):
             restored.fit(self.X, self.y)
-        self.assertEqual(restored.kernel_computation_, 'guarded_norm_sum_rel_v2')
+        self.assertEqual(restored.kernel_computation_, 'owned_guarded_norm_sum_v1')
         self.assertEqual(restored.kernel_self_construction_, 'norm_first_v1')
         reference = guarded_rbf(restored._Xfit, restored._Xfit, gamma=.3,
                                 mode='norm_sum', self_kernel=True, preserve_errors=True)
@@ -104,7 +104,7 @@ class RBFComputationTests(unittest.TestCase):
         self.assertFalse(restored._cv_cache_matches(self.X))
         restored.cv_init(self.X)
         self.assertEqual(restored._cv_rbf_self_generation, 'norm_first_v1')
-        self.assertEqual(restored._cv_kernel_computation, 'guarded_norm_sum_rel_v2')
+        self.assertEqual(restored._cv_kernel_computation, 'owned_guarded_norm_sum_v1')
         self.assertTrue(restored._cv_cache_matches(self.X))
         np.testing.assert_array_equal(restored._cv_K, reference)
 

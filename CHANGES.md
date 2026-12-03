@@ -6,6 +6,68 @@ development is guided by Chang Cheng. The original implementation by Iain
 Carmichael, upstream maintenance by David Allemang and Kitware, and the MIT
 license remain credited in the [README](README.md) and [license](LICENSE.txt).
 
+## 2.0.3.dev3 (development)
+
+- Add `prediction_jobs=2` for eligible batched dense Gaussian predictions in
+  `KernGDWD` and `KernGDWDCV`. Both score and label predictions accept a
+  per-call override. One worker remains the default.
+
+## 2.0.3.dev2 (development)
+
+- Add `dwd.prediction.supports_threaded_prediction_v1(model)` for dispatchers
+  that evaluate distinct fitted binary models on shared dense query rows.
+
+## 2.0.3.dev1 (development)
+
+- Provide public interfaces for classification labels and reports, compact
+  solver diagnostics, serial reporting, residual runtime observations and
+  fitted kernel state comparisons. Ensemble DWD 0.4.2.dev1 uses these
+  interfaces and requires `dwd>=2.0.3.dev1,<2.1`.
+- Missing dependency metadata disables affected numerical shortcuts while
+  preserving the checked arithmetic and validation paths.
+- New eligible `kernel='rbf', rbf_computation='standard'` fits use DWD's
+  guarded Gaussian throughout training, validation and prediction. Older
+  releases could use a replacement registered with scikit-learn. To keep
+  using a replacement's values or logging, pass `kernel=my_evaluator`, where
+  `my_evaluator(X_train, X_query, **kernel_kws)` returns a training-by-query
+  matrix. Callable kernels use the callable solver checks. Saved models retain
+  their recorded arithmetic, and new fits rebuild incompatible CV matrices.
+- Dense named-linear L-BFGS fits retain feature-space final reporting through
+  verified forwarding wrappers. An unfamiliar dispatch can qualify by matching
+  the entire training Gram matrix to the feature product.
+- A prepared named-linear fit checks that its saved Gram matrix still represents
+  the kernel used for fitting when the execution context changes. If the
+  matrix changes, the fit computes its solver state from the current matrix.
+  A fitted named-linear model uses the caller's job count for a verified
+  standard kernel. When a different job count selects an unfamiliar kernel,
+  prediction reuses the verified fit-time evaluator if it fits the caller's
+  thread budget. Otherwise it raises before returning a score.
+- The shared-fold search helper preserves private edits to supported
+  copy-on-write inputs in process searches with a recognized scikit-learn fit.
+  Serial and process searches also handle equivalent renames of scikit-learn's
+  fold scorer, candidate evaluator, executor variable, checked splitter, and
+  fit validation decorator. DWD checks the worker count after parameter
+  validation and checks the executor that will submit the folds. If DWD cannot
+  verify that process workers received the caller's fold data, it raises before
+  publishing new cross-validation scores or refitting a winner. Worker scorers
+  may already have run.
+  An unfamiliar public fit wrapper requires a threading or sequential backend
+  throughout the fit, even when the initial worker count is one. Weekly
+  Python 3.12 jobs check the installed wheel against stable and prerelease
+  dependencies.
+- In a serial KernMD grid search, scikit-learn runs callback setup and final
+  refit with the public estimator and feature array. DWD shares fold data on
+  tested scikit-learn releases when it recognizes the fold routines and finds
+  no active callbacks. Other releases use ordinary fold jobs.
+- Process searches preserve explicit folds when scikit-learn renames the
+  field that stores them. DWD uses the splitter selected for the actual fit,
+  so importing the search helper no longer depends on scikit-learn accepting
+  an empty fold list. If joblib changes how it dispatches batches or
+  transports edited fold indices, DWD checks that the scorer can receive
+  those indices safely and raises before candidate selection if verification fails.
+- Serial shared-fold searches recognize equivalent NumPy row indexing and
+  axis-zero `take` calls, preserving fold order and duplicate rows.
+
 ## 2.0.2
 
 - The `test` and `test-base` extras support pandas 2.2.0 with NumPy 1.26
@@ -300,7 +362,7 @@ license remain credited in the [README](README.md) and [license](LICENSE.txt).
   kernels, chi-squared kernels and `KernMD`, and preserve dynamic pairwise tags
   for precomputed inputs. Document the separate multiclass OvO wrapper and the
   training/query distinction. Algorithms, validation rules and defaults are
-  unchanged; see [classification and input support](README.md#classification-and-input-support).
+  unchanged; see [classification and input support](docs/classification.md).
 
 - Replace the array-valued default `lambd_vals` and `q_vals` in `GenDWDCV`
   and `KernGDWDCV` with immutable tuples of the same `np.logspace` values.

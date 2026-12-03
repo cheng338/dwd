@@ -11,6 +11,51 @@ installed payload bytes against the exact wheel. They also check the expected
 native or portable routes. The test bundle contains tests, fixtures, examples and
 metadata, but no importable package source root.
 
+## Checkout tests
+
+For the source test suite, use a separate development environment. From the
+DWD checkout root run these commands in a POSIX shell, Windows PowerShell or
+Command Prompt. Building the native helpers requires a C compiler and linker.
+For a portable build, use the [portable install command](../README.md#install-from-this-checkout)
+for your shell. Replace the install target `.` with `'.[test]'` in POSIX shell
+or `.[test]` in the Windows command.
+
+```shell
+python -m pip install ".[test]"
+python -m pytest tests -o "python_files=test*.py" -ra
+```
+
+Use `.[test-base]` in a separate environment to run the suite without CVXPY.
+Optional SOCP tests skip. Both test extras support pandas 2.2.0 with NumPy
+1.26 on Python 3.11 and 3.12. The pandas minimum is 2.2.3 on Python 3.13,
+2.3.3 on Python 3.14 and 3.0.6 on Python 3.15 and later.
+
+The full matrix targets Python 3.11 and 3.12. On standard CPython 3.14 and
+3.15, the DWD 2.0.2 portable wheel passed eight focused pandas tests per
+interpreter on Windows and Linux, covering nullable row selectors, exact
+accuracy and fitting adjacent unsigned labels. The 3.16 check evaluated
+dependency markers only. Historical Python 3.10 companion wheels are archived.
+See the [numerical validation record](../VALIDATION.md), including the
+[November 19 paired release comparison](../VALIDATION.md#november-19-2026-paired-release-comparison).
+Notebooks and figures under `doc/` describe earlier implementations.
+
+## Dependency updates
+
+The weekly Dependency compatibility workflow runs on Linux with Python 3.12.
+One job resolves stable dependencies. A second allows prereleases of NumPy,
+SciPy, scikit-learn, joblib and pandas. Each records the installed versions
+and exercises the native wheel, guarded RBF distances, dense linear L-BFGS
+stationarity reports, worker transport, string scoring, sparse pandas folds
+and fitted CVXPY persistence. The usual
+push and pull-request jobs continue to exercise the selected dependency floors.
+
+These checks cover behaviors for which upstream libraries expose limited public
+interfaces. Configured scikit-learn scorers carry class-specific options,
+joblib transports mapped arrays to workers, pandas stores exact sparse
+integers and CVXPY retains solver state. When a dependency changes, check
+the affected public result against its fixture before qualifying a new
+implementation layout.
+
 ## Prepare the inputs and environment
 
 - Use the source, tests and checker that produced the wheel. For a published
@@ -82,7 +127,7 @@ alone does not replace the artifact check and detached bundle.
 
 The `released-1.3.19` route contract describes historical DWD 1.3.19 route
 expectations. Use it with that version's matching artifacts and tests. For
-DWD 2.0.1 and 2.0.2 use `current`. The [CI workflow](../.github/workflows/tests.yml)
+DWD 2.0.1, 2.0.2 and this development checkout, use `current`. The [CI workflow](../.github/workflows/tests.yml)
 defines the build matrix. It builds a source distribution, verifies its contents, builds the wheel from
 that distribution and qualifies the installed artifact. This page reuses those
 helpers; it does not introduce a second build or validation implementation.

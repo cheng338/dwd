@@ -1,6 +1,7 @@
 """Small numerical and recovery checks for the standalone tuning example."""
 from contextlib import ExitStack
 import copy
+from importlib.util import find_spec
 import inspect
 import json
 from pathlib import Path
@@ -11,8 +12,10 @@ from unittest.mock import patch
 import warnings
 
 import numpy as np
+from joblib import parallel_config
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.sparse import csr_matrix
+from sklearn import config_context
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
@@ -328,7 +331,9 @@ class ResumableKernelCVTests(unittest.TestCase):
         self.assertEqual(result['best_score'], baseline['best_score'])
         assert_array_equal(result['best_clf'].dual_coef_, baseline['best_clf'].dual_coef_)
         self.assert_work(result, 4, 0, True)
-        with patch.object(example, '_fit_and_score', side_effect=AssertionError('CV rerun')):
+        with warnings.catch_warnings(), patch.object(
+                example, '_fit_and_score', side_effect=AssertionError('CV rerun')):
+            warnings.simplefilter('error', RuntimeWarning)
             resumed = self.run_example(resume=True)
         self.assert_work(resumed, 0, 4, True)
 
@@ -945,6 +950,182 @@ class ResumableKernelCVTests(unittest.TestCase):
         with patch.object(example, '_fit_and_score', side_effect=AssertionError('CV rerun')):
             replayed = self.run_example('parallel', scale=True, jobs=1, resume=True)
         self.assert_work(replayed, 0, 4, True)
+
+    @unittest.skipIf(find_spec('polars') is not None, 'exercises missing optional Polars')
+    def test_workers_honor_requested_scaler_container(self):
+        with config_context(transform_output='polars'):
+            for name, jobs, require in [('serial', 1, None), ('process', 2, None),
+                                        ('threads', 2, 'sharedmem')]:
+                with self.subTest(name=name), parallel_config(require=require):
+                    with self.assertRaisesRegex(ImportError, 'polars'):
+                        self.run_example(name, scale=True, jobs=jobs, refit_best=False)
+                    self.assertEqual(self.receipts(name), [])
+
+    def test_warning_promotion_invalidates_previously_successful_folds(self):
+        options = dict(X=np.arange(12.)[:, None] * 1000., y=np.tile([0, 1], 6),
+                       params={}, cv=2, refit_best=False,
+                       clf=self.model(kernel='laplacian', kernel_kws={'gamma': 1.}))
+        with np.errstate(under='warn'), warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='underflow encountered in exp', category=RuntimeWarning)
+            work = self.run_example(**options)['work_summary']
+            self.assertEqual((work['executed_evaluations'], work['replayed_evaluations']), (2, 0))
+            before = {p: p.read_bytes() for p in self.receipts()}
+            self.assertEqual(len(before), 2)
+            warnings.filterwarnings('error', message='underflow encountered in exp', category=RuntimeWarning)
+            with self.assertRaisesRegex(RuntimeWarning, 'underflow'):
+                self.run_example('fresh-promoted', **options)
+            with self.assertRaises(CheckpointError):
+                self.run_example(resume=True, **options)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts()}, before)
+            self.assertEqual(self.receipts('fresh-promoted'), [])
+
+    def test_numpy_underflow_reaches_each_fold_and_invalidates_replay(self):
+        options = dict(X=np.arange(12.)[:, None] * 40, y=np.tile([0, 1], 6),
+                       clf=self.model(kernel_kws={'gamma': 1.}), params={}, cv=2, refit_best=False)
+        with np.errstate(under='raise'):
+            for name, jobs, require in [('serial', 1, None), ('process', 2, None),
+                                        ('threads', 2, 'sharedmem')]:
+                with self.subTest(name=name), parallel_config(require=require):
+                    with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                        self.run_example(name, jobs=jobs, **options)
+                    self.assertEqual(self.receipts(name), [])
+        with np.errstate(under='ignore'):
+            self.run_example('complete', **options)
+        with np.errstate(under='raise'), self.assertRaises(CheckpointError):
+            self.run_example('complete', resume=True, **options)
+        with np.errstate(under='call', call=lambda error, flag: None):
+            with self.assertRaisesRegex(CheckpointError, 'active NumPy error handler'):
+                self.run_example('handler', **options)
+
+    def test_replay_checks_sklearn_config_before_reusing_scaled_folds(self):
+        with config_context(transform_output='default', assume_finite=True):
+            self.run_example(scale=True, refit_best=False)
+            generation = self.root / 'run' / 'generation.json'
+            before = generation.read_bytes()
+            for change in [{'transform_output': 'pandas'}, {'assume_finite': False}]:
+                with self.subTest(change=change), config_context(**change):
+                    with self.assertRaisesRegex(CheckpointError, 'sklearn_config'):
+                        self.run_example(scale=True, refit_best=False, resume=True)
+                    self.assertEqual(before, generation.read_bytes())
+            with config_context(display='text', print_changed_only=False):
+                replay = self.run_example(scale=True, refit_best=False, resume=True)
+            self.assert_work(replay, 0, 4, False)
+
+    def test_delegated_kernel_underflow_is_independent_of_fold_dispatch(self):
+        options = dict(X=np.arange(12.)[:, None] * 1000., y=np.tile([0, 1], 6),
+                       params={}, cv=2, refit_best=False)
+        with np.errstate(under='raise'):
+            for explicit in ({}, {'n_jobs': None}, {'n_jobs': 2}):
+                model = self.model(kernel='laplacian', kernel_kws={'gamma': 1., **explicit})
+                for name, jobs, require in [('serial', 1, None), ('process', 2, None),
+                                            ('threads', 2, 'sharedmem')]:
+                    folder = f'{name}-{len(explicit)}-{explicit.get("n_jobs")}'
+                    with self.subTest(folder=folder), parallel_config(
+                            backend='threading', n_jobs=2, require=require):
+                        with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                            self.run_example(folder, jobs=jobs, clf=model, **options)
+                        self.assertEqual(self.receipts(folder), [])
+
+    def test_remaining_delegated_kernel_fold_preserves_its_failure_on_resume(self):
+        X = np.array([0., .1, .2, .3, .4, .5, 1000., 1100.])[:, None]
+        options = dict(X=X, y=np.tile([0, 1], 4), params={}, refit_best=False,
+                       clf=self.model(kernel='laplacian', kernel_kws={'gamma': 1.}),
+                       cv=[(np.arange(4), np.array([4, 5])), (np.arange(6), np.array([6, 7]))])
+        with parallel_config(backend='threading', n_jobs=2), np.errstate(under='raise'):
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example(jobs=1, **options)
+            saved, = self.receipts()
+            before = saved.read_bytes()
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example(jobs=2, resume=True, **options)
+            self.assertEqual(self.receipts(), [saved])
+            self.assertEqual(saved.read_bytes(), before)
+
+    def test_process_local_backend_registration_cannot_hide_strict_underflow(self):
+        from joblib.parallel import BACKENDS, ThreadingBackend
+
+        class FixedPool(ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                return 2
+
+        X = np.arange(12.)[:, None] * 1000.
+        options = dict(X=X, y=np.tile([0, 1], 6), params={}, cv=2, refit_best=False,
+                       clf=self.model(kernel='laplacian', kernel_kws={'gamma': 1.}))
+        with parallel_config(backend=ThreadingBackend(), n_jobs=2), \
+                patch.dict(BACKENDS, threading=FixedPool, sequential=FixedPool), np.errstate(under='raise'):
+            for name, jobs, resume in [('saved', 1, False), ('fresh', 2, False), ('saved', 2, True)]:
+                with self.subTest(name=name, jobs=jobs, resume=resume):
+                    with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                        self.run_example(name, jobs=jobs, resume=resume, **options)
+                    self.assertEqual(self.receipts(name), [])
+
+            # Each fold stays within one cluster. Only the full-data refit
+            # evaluates a kernel across the two widely separated clusters.
+            options.update(X=np.array([0., .1, .2, .3, 1000., 1000.1, 1000.2, 1000.3])[:, None],
+                           y=np.tile([0, 1], 4), cv=[([0, 1], [2, 3]), ([4, 5], [6, 7])])
+            self.run_example('refit', **options)
+            saved = {p: p.read_bytes() for p in self.receipts('refit')}
+            self.assertEqual(len(saved), 2)
+            options['refit_best'] = True
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example('refit', resume=True, **options)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts('refit')}, saved)
+
+    def test_explicit_kernel_jobs_with_replaced_threading_backend_are_frozen_inline(self):
+        from joblib.parallel import BACKENDS, ThreadingBackend
+
+        class Replacement(ThreadingBackend):
+            def __init__(self, **kwargs):
+                raise AssertionError('A process-local threading backend ran inside a fold')
+
+        options = dict(clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': 2}),
+                       params={}, refit_best=False)
+        with parallel_config(backend=ThreadingBackend(), n_jobs=2):
+            with patch.dict(BACKENDS, threading=Replacement):
+                first = self.run_example(**options)
+                resumed = self.run_example(jobs=2, resume=True, **options)
+                self.assertEqual(first['best_score'], resumed['best_score'])
+                self.assertEqual(resumed['work_summary']['replayed_evaluations'], 2)
+            with self.assertRaisesRegex(CheckpointError, 'kernel_workers'):
+                self.run_example(resume=True, **options)
+
+    def test_replay_checks_explicit_effective_kernel_workers(self):
+        options = dict(clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': 2}),
+                       params={}, refit_best=False)
+        with parallel_config(backend='sequential', n_jobs=1):
+            self.run_example(**options)
+            before = [p.read_bytes() for p in self.receipts()]
+        with parallel_config(backend='threading', n_jobs=2):
+            with self.assertRaisesRegex(CheckpointError, 'kernel_workers'):
+                self.run_example(resume=True, **options)
+        self.assertEqual(before, [p.read_bytes() for p in self.receipts()])
+
+    def test_fold_kernel_worker_count_uses_python_integer_arithmetic(self):
+        X = np.arange(300.)[:, None] / 300
+        options = dict(X=X, y=np.tile([0, 1], 150), params={}, refit_best=False,
+                       cv=[(np.arange(190), np.arange(190, 300))])
+        with parallel_config(backend='threading', n_jobs=2):
+            reference = self.run_example('python', clf=self.model(
+                kernel='laplacian', kernel_kws={'gamma': 1., 'n_jobs': 2}), **options)
+            child = self.model(kernel='laplacian', kernel_kws={'gamma': 1., 'n_jobs': np.int8(2)})
+            observed = self.run_example('narrow', clf=child, **options)
+        self.assertEqual(observed['best_score'], reference['best_score'])
+        self.assertIs(type(child.kernel_kws['n_jobs']), np.int8)
+
+    def test_checkpoint_resolves_original_worker_scalar_on_custom_backend(self):
+        from joblib.parallel import ThreadingBackend
+
+        class TypedBackend(ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                return 1 if type(n_jobs) is np.int8 else super().effective_n_jobs(n_jobs)
+
+        child = self.model(kernel='laplacian', kernel_kws={'gamma': 1., 'n_jobs': np.int8(2)})
+        options = dict(clf=child, params={}, refit_best=False)
+        with parallel_config(backend=TypedBackend(), n_jobs=2):
+            self.run_example(**options)
+        with parallel_config(backend='threading', n_jobs=2):
+            with self.assertRaisesRegex(CheckpointError, 'kernel_workers'):
+                self.run_example(resume=True, **options)
 
     def test_restricted_example_rejects_unsupported_inputs_before_fitting(self):
         class DerivedKernGDWD(KernGDWD):

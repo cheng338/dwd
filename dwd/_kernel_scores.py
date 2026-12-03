@@ -49,6 +49,8 @@ def _expanded_row(K, alpha, sparse, i, *, _split_b=None):
     return _fsum(high.tolist() + low.tolist())
 
 
+_WIDE_SCALAR_ROWS = (('_expanded_row', _expanded_row, _expanded_row.__code__),)
+
 
 # Bound the extra product-array work. The byte allowance conservatively accounts
 # for elementwise temporaries; per-row Python summation storage remains O(n).
@@ -299,3 +301,8 @@ def adaptive_kernel_matvec(K, alpha):
                     split_alpha = _split_operand(alpha)
             scores[index] = _expanded_row(K, alpha, sparse, index, _split_b=split_alpha)
     return scores
+
+
+_THREADED_MATVEC_BINDINGS = tuple(
+    (fn.__name__, fn, fn.__code__)
+    for fn in (adaptive_kernel_matvec, compensated_kernel_matvec))

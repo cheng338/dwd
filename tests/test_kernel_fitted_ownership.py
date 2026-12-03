@@ -1,6 +1,7 @@
 """Fitted predictors own their basis and use the kernel that produced it."""
 import pickle
 import unittest
+from collections import defaultdict
 from unittest.mock import patch
 
 import numpy as np
@@ -32,6 +33,77 @@ class _KernelFixture(unittest.TestCase):
 
 
 class FittedKernelOwnershipTests(_KernelFixture):
+    def test_delegated_kernel_workers_use_python_row_indices(self):
+        from joblib import parallel_config
+        X = np.arange(190, dtype=float)[:, None] / 190
+        y = np.arange(len(X)) % 2
+        query = np.arange(260, dtype=float)[:, None] / 260
+
+        def fit(workers):
+            return self.estimator(kernel='laplacian', kernel_kws=defaultdict(list, gamma=1., n_jobs=workers),
+                                  max_iter=2).fit(X, y)
+
+        with parallel_config(backend='threading', n_jobs=2):
+            expected = fit(2)
+            for narrow in (np.int8(2), np.uint8(2)):
+                with self.subTest(count=type(narrow)):
+                    model = fit(narrow)
+                    assert_array_equal(model.dual_coef_, expected.dual_coef_)
+                    assert_array_equal(model.decision_function(query), expected.decision_function(query))
+                    self.assertIs(type(model.kernel_kws_['n_jobs']), type(narrow))
+                    self.assertIs(type(model.kernel_kws['n_jobs']), type(narrow))
+
+    def test_narrow_relative_jobs_resolve_before_cpu_and_row_arithmetic(self):
+        from joblib import parallel_config
+        from sklearn.metrics import pairwise
+        from dwd._named_executor import _effective_jobs
+        X = np.arange(190, dtype=float)[:, None] / 190
+        y = np.arange(len(X)) % 2
+        with patch('joblib._parallel_backends.cpu_count', return_value=129):
+            for kernel in ('linear', 'laplacian'):
+                with self.subTest(kernel=kernel), parallel_config(backend='threading', n_jobs=1):
+                    kwargs = dict(kernel=kernel, max_iter=2)
+                    expected = self.estimator(**kwargs, kernel_kws={'n_jobs': -128}).fit(X, y)
+                    expected_scores = expected.decision_function(X)
+                    narrow = np.int8(-128)
+                    self.assertEqual(_effective_jobs(vars(pairwise), narrow), 2)
+                    model = self.estimator(**kwargs, kernel_kws={'n_jobs': narrow}).fit(X, y)
+                    assert_array_equal(model.decision_function(X), expected_scores)
+                    with parallel_config(backend='threading', n_jobs=narrow):
+                        self.assertEqual(_effective_jobs(vars(pairwise)), 2)
+                        implicit = self.estimator(**kwargs, kernel_kws={}).fit(X, y)
+                        assert_array_equal(implicit.decision_function(X), expected_scores)
+
+    def test_custom_kernel_backend_receives_original_worker_scalar(self):
+        from joblib import parallel_config
+        from joblib.parallel import ThreadingBackend
+        seen = []
+
+        class CappedBackend(ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                seen.append(n_jobs)
+                return 1
+
+        with parallel_config(backend=CappedBackend()):
+            model = self.estimator(kernel='laplacian', kernel_kws={'n_jobs': np.int8(2)})
+            model.fit(self.X, self.y).predict(self.query)
+        self.assertTrue(any(type(count) is np.int8 for count in seen))
+
+    def test_replacement_pairwise_kernel_receives_original_worker_option(self):
+        from dwd import kernel_utils
+        original = kernel_utils.pairwise_kernels
+        received = []
+
+        def replacement(*args, n_jobs, **kwargs):
+            received.append(type(n_jobs))
+            return original(*args, n_jobs=int(n_jobs), **kwargs)
+
+        with patch.object(kernel_utils, 'pairwise_kernels', replacement):
+            model = self.estimator(kernel='laplacian', kernel_kws={'n_jobs': np.int8(2)})
+            model.fit(self.X, self.y).predict(self.query)
+        self.assertTrue(received)
+        self.assertEqual(set(received), {np.int8})
+
     def test_dense_and_sparse_caller_mutation_cannot_change_fitted_scores(self):
         for layout in ('C', 'F', 'csr'):
             for cached in (False, True):
@@ -138,6 +210,18 @@ class FittedKernelOwnershipTests(_KernelFixture):
 
 
 class WrapperBatchControlTests(_KernelFixture):
+    def test_numpy_integer_size_preserves_all_batch_boundaries(self):
+        model = self.estimator().fit(self.X, self.y)
+        query = np.tile(self.query, (43, 1))[:300]
+        expected = model.decision_function(query, prediction_batch_size=64)
+        for size in (np.int8(64), np.uint8(64)):
+            with self.subTest(dtype=size.dtype):
+                with patch.object(model, '_compute_kernel', wraps=model._compute_kernel) as compute:
+                    scores = model.decision_function(query, prediction_batch_size=size)
+                self.assertEqual([len(call.args[0]) for call in compute.call_args_list],
+                                 [64, 64, 64, 64, 44])
+                assert_allclose(scores, expected, rtol=1e-13, atol=1e-13)
+
     def test_cv_current_batch_limit_and_per_call_override_do_not_mutate_child(self):
         model = KernGDWDCV(kernel='rbf', kernel_kws_vals=[{'gamma': .3}],
                           lambd_vals=[.1], q_vals=[1.], cv=2, stopping='fixed',

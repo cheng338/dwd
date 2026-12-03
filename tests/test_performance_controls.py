@@ -24,7 +24,14 @@ for _name, _expected in json.loads((OLD/'provenance.json').read_text())['files']
 def load(name, path):
     spec = importlib.util.spec_from_file_location('dwd.' + name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Match normal imports while the solver records its reporting functions.
+    # Keep this private oracle alias local to loading the variant.
+    assert spec.name not in sys.modules
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
     return module
 
 old_scores=load('_perf_old_scores',OLD/'_kernel_scores.py')

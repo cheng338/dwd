@@ -1,5 +1,7 @@
 """Finite construction/cache/provenance contracts; no solver-policy replacement."""
 import pickle
+import importlib
+from contextlib import ExitStack
 from types import MethodType
 from unittest.mock import patch
 
@@ -75,7 +77,7 @@ def test_owned_preparation_and_cross_query_routing(kind):
     current.kernel_self_construction_ = 'unrelated_self_marker'
     second = current._compute_kernel(query)
     np.testing.assert_array_equal(first, second)
-    assert current.kernel_computation_ == 'guarded_norm_sum_rel_v2'
+    assert current.kernel_computation_ == 'owned_guarded_norm_sum_v1'
 
 
 @pytest.mark.parametrize('kind', ['dense', 'csr'])
@@ -169,10 +171,8 @@ def test_small_asymmetric_external_matrices_are_not_repaired(route):
 
 @pytest.mark.parametrize('hook', ['subclass', 'instance_compute', 'class_compute',
                                   'training_method', 'known_psd', 'cv_init',
-                                  'pairwise', 'registry', 'guarded', 'sparse_dot'])
+                                  'pairwise', 'guarded'])
 def test_custom_construction_never_gets_new_provenance(hook):
-    import sklearn.metrics.pairwise as pairwise
-    import sklearn.utils.extmath as extmath
     import dwd._guarded_rbf as guarded
     X = features()
     current = model()
@@ -194,20 +194,92 @@ def test_custom_construction_never_gets_new_provenance(hook):
                 return original(self, *args, **kwargs)
             with patch.object(KernGDWD, name, wrapper):
                 current.cv_init(X)
-        elif hook == 'registry':
-            original = pairwise.PAIRWISE_KERNEL_FUNCTIONS['rbf']
-            with patch.dict(pairwise.PAIRWISE_KERNEL_FUNCTIONS,
-                            {'rbf': lambda *a, **k: original(*a, **k)}):
-                current.cv_init(X)
         else:
             owner, name = {'pairwise': (kernel_utils, 'pairwise_kernels'),
-                           'guarded': (guarded, 'guarded_rbf'),
-                           'sparse_dot': (extmath, 'safe_sparse_dot')}[hook]
+                           'guarded': (guarded, 'guarded_rbf')}[hook]
             original = getattr(owner, name)
-            with patch.object(owner, name, lambda *a, **k: original(*a, **k)):
+            with patch.object(owner, name, wraps=original) as observer:
                 current.cv_init(X)
+                observer.assert_called()
     assert marker(current) is None
     assert getattr(current, '_cv_rbf_self_generation', None) is None
+
+
+@pytest.mark.parametrize('hook', ['rbf', 'dot'])
+@pytest.mark.parametrize('at_import', [False, True])
+def test_dependency_forwarder_preserves_exact_norm_first_geometry(hook, at_import):
+    from sklearn.metrics import pairwise
+    from sklearn.utils import extmath
+    from dwd import _guarded_rbf, _prediction_norms, _rbf
+    generator = np.random.default_rng(124)
+    train = generator.normal(size=(16, 7))
+    query = generator.normal(size=(13, 7))
+    y = np.arange(16) % 2
+    options = dict(kernel_kws={'gamma': .15}, lambd=.1, max_iter=5)
+    baseline = model(**options).cv_init(train).fit(train, y)
+    baseline_kernel = baseline._compute_kernel(query)
+    baseline_scores = {batch: baseline.decision_function(query, prediction_batch_size=batch)
+                       for batch in (None, 3)}
+    original = pairwise.rbf_kernel if hook == 'rbf' else extmath.safe_sparse_dot
+
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+
+    try:
+        with ExitStack() as scope:
+            if hook == 'rbf':
+                scope.enter_context(patch.object(pairwise, 'rbf_kernel', forward))
+                scope.enter_context(patch.dict(pairwise.PAIRWISE_KERNEL_FUNCTIONS, rbf=forward))
+            else:
+                for module in (pairwise, extmath, *([_rbf, _guarded_rbf] if at_import else [])):
+                    scope.enter_context(patch.object(module, 'safe_sparse_dot', forward))
+            if at_import:
+                importlib.reload(_prediction_norms)
+            current = model(**options).cv_init(train).fit(train, y)
+            assert current.kernel_self_construction_ == POLICY
+            assert current.kernel_computation_ == 'owned_guarded_norm_sum_v1'
+            np.testing.assert_array_equal(current._cv_K, baseline._cv_K)
+            np.testing.assert_array_equal(current._compute_kernel(query), baseline_kernel)
+            for batch in (None, 3):
+                np.testing.assert_array_equal(current.decision_function(query, prediction_batch_size=batch),
+                                              baseline_scores[batch])
+            shifted = float(2**40) + np.array([[-3.], [-2.], [-1.], [1.], [2.], [3.]])
+            new = float(2**40) + np.array([[-2.5], [-1.5], [1.5], [2.5]])
+            fitted = model(max_iter=100, lambd=.02).fit(shifted, [0, 0, 0, 1, 1, 1])
+            for restored in (fitted, pickle.loads(pickle.dumps(fitted))):
+                np.testing.assert_array_equal(restored.predict(new), [0, 0, 1, 1])
+                expected = np.exp(-.5 * (shifted - new.T)**2)
+                np.testing.assert_allclose(restored._compute_kernel(new), expected, rtol=2e-15)
+            # A new fit and its preparation own the evaluator even when an
+            # upstream wrapper changes its target without changing identity.
+            original = lambda *args, **kwargs: np.zeros((1, 1))
+            assert current._cv_cache_matches(train)
+            current.fit(train, y)
+            np.testing.assert_array_equal(current._compute_kernel(query), baseline_kernel)
+            np.testing.assert_array_equal(fitted.predict(new), [0, 0, 1, 1])
+    finally:
+        importlib.reload(_prediction_norms)
+
+
+def test_registry_retarget_during_construction_preserves_owned_cache():
+    from sklearn.metrics import pairwise
+    from dwd import _guarded_rbf
+    target = pairwise.rbf_kernel
+    def forward(*args, **kwargs):
+        return target(*args, **kwargs)
+    apply_pairs = _guarded_rbf._apply_pairs
+    def retarget(*args, **kwargs):
+        nonlocal target
+        target = lambda *a, **k: np.ones((1, 1))
+        return apply_pairs(*args, **kwargs)
+    current = model()
+    expected = model().cv_init(features())._cv_K
+    with (patch.dict(pairwise.PAIRWISE_KERNEL_FUNCTIONS, rbf=forward),
+          patch.object(_guarded_rbf, '_apply_pairs', retarget)):
+        current.cv_init(features())
+        np.testing.assert_array_equal(pairwise.pairwise_kernels(features(), metric='rbf'), [[1.]])
+        assert current._cv_cache_matches(features())
+    np.testing.assert_array_equal(current._cv_K, expected)
 
 
 @pytest.mark.parametrize('route', ['direct', 'linear', 'legacy'])
@@ -240,6 +312,6 @@ def test_upfront_policy_uses_one_unchanged_guarded_self_evaluation():
     finally:
         sys.setprofile(previous)
     assert sys.getprofile() is previous
-    assert calls == [('norm_sum', True)]
+    assert calls == [('owned_guarded_norm_sum_v1', True)]
     assert marker(prepared) == POLICY
     assert prepared.kernel_symmetry_correction_ == 0.

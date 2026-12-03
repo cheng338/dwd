@@ -14,6 +14,7 @@ from sys import modules, version_info
 from types import GetSetDescriptorType, MethodType, SimpleNamespace
 
 import numpy as np
+from scipy.sparse import issparse
 from sklearn.base import ClassifierMixin
 from sklearn.metrics import accuracy_score
 from sklearn.utils.multiclass import check_classification_targets
@@ -37,6 +38,29 @@ def _sorted_class_labels(y):
     """Return sorted, distinct representatives in the training label dtype."""
     classes = np.unique(_comparison_labels(y))
     return classes.astype(y.dtype) if y.dtype.kind == 'T' else classes
+
+
+def _binary_class_error(name, classes, count):
+    """Describe already-rejected class representatives without coercing labels."""
+    if type(count) is not int:
+        return ValueError(f'{name} requires exactly two classes.')
+    unit = 'class' if count == 1 else 'classes'
+    message = (f'Only binary classification is supported. {name} requires exactly two classes. '
+               f'Found {count} {unit}.')
+    if (count > 2 and type(classes) is np.ndarray and classes.ndim == 1
+            and id(classes.dtype.type) in _PLAIN_FLOAT_TYPES
+            and any(isfinite(value) and not value.is_integer() for value in classes)):
+        message += ' The nonintegral target values may represent a continuous response.'
+    return ValueError(message)
+
+
+def _feature_count_error(estimator, observed, expected):
+    if type(observed) is not int or type(expected) is not int:
+        return ValueError('Feature count differs from training data.')
+    # Use the stored class name without invoking custom lookup or formatting.
+    name = str.__str__(type.__dict__['__name__'].__get__(type(estimator)))
+    return ValueError(f'X has {observed} features, but {name} '
+                      f'is expecting {expected} features as input.')
 
 
 def _check_other_float_labels(y, *, discrete=False):
@@ -2690,7 +2714,7 @@ def _pandas_array_target(y, array, pd, mode):
     return dense.reshape(frame_shape or array.shape)
 
 
-def _accuracy_for_mixed_ids(integers, floats, float_source, weights):
+def _mixed_id_matches(integers, floats, float_source):
     """Compare integral floats and 64-bit IDs without rounding the integer side."""
     integers, floats = column_or_1d(integers), column_or_1d(floats)
     check_consistent_length(integers, floats)
@@ -2705,7 +2729,7 @@ def _accuracy_for_mixed_ids(integers, floats, float_source, weights):
         original = column_or_1d(np.asarray(float_source, dtype=object))
         matches = np.fromiter((int(u) == int(v) for u, v in zip(integers, original)),
                               dtype=bool, count=len(integers))
-    return accuracy_score(np.ones_like(matches), matches, sample_weight=weights)
+    return matches
 
 
 def _temporal_label_matches(truth, labels, *, paired):
@@ -2826,15 +2850,26 @@ def _custom_comparison_types(values, labels):
 
 
 def exact_label_matches(values, labels, *, value_source=None, label_source=None):
-    """Compare aligned scalar IDs, or broadcast a single class representative."""
+    """Compare aligned scalar IDs, or broadcast a single class representative.
+
+    A source used to recover type-sensitive operands must represent the same
+    number of rows as its corresponding comparison vector.
+    """
+    n_values, n_labels = len(values), len(labels)
+    if n_labels != n_values and n_labels != 1:
+        raise ValueError('Labels must match the number of values or contain one class representative.')
     custom = _custom_comparison_types(values, labels)
     if custom:
         # Normalizing a vector of otherwise ordinary NumPy subclasses on
         # its own can discard a type recognized by the opposite operand.
         if value_source is not None:
             values = _original_label_vector(value_source)
+            if len(values) != n_values:
+                raise ValueError('The value source must match the number of comparison values.')
         if label_source is not None:
             labels = _original_label_vector(label_source)
+            if len(labels) != n_labels:
+                raise ValueError('The label source must match the number of comparison labels.')
         # A stored numeric subclass can itself define the paired comparison.
         values = list(map(_unbox_numeric_array, values))
         labels = list(map(_unbox_numeric_array, labels))
@@ -2856,66 +2891,78 @@ def exact_label_matches(values, labels, *, value_source=None, label_source=None)
         dtype=bool, count=len(values))
 
 
+def _accuracy_targets(prepared_truth, y_pred):
+    """Return sklearn accuracy operands, preserving exact label comparisons."""
+    y, exact_y = prepared_truth
+    predicted, result = _label_source_and_target(y_pred, 'score')
+    if issparse(result):
+        # sklearn computes subset accuracy for sparse multilabel predictions.
+        # np.asarray would replace the entire sparse matrix with a scalar.
+        return exact_y, result
+    exact_y, result = _temporal_comparison_targets(exact_y, result)
+    predictions = np.asarray(result)
+    if isinstance(exact_y, _SparseTextObservations) and (predictions.dtype.kind in 'UST'
+            or _integral_id_kind(predictions)
+            or predictions.dtype.kind == 'O' and _all_sparse_text(predictions.flat, 'score')):
+        left, right = column_or_1d(exact_y), column_or_1d(predictions)
+        check_consistent_length(left, right)
+        matches = exact_label_matches(left, right, label_source=predicted)
+        return np.ones_like(matches), matches
+    if predictions.dtype.kind in 'Mm' and not isinstance(exact_y, np.ndarray):
+        truth = np.asarray(exact_y)
+        if truth.dtype.kind in 'Mm':
+            exact_y = truth
+    if (isinstance(exact_y, _MixedTemporalObservations) or isinstance(result, _MixedTemporalObservations)
+            or (predictions.dtype.kind in 'Mm' and isinstance(exact_y, np.ndarray)
+                and exact_y.dtype.kind in 'Mm')):
+        labels = result if isinstance(result, _MixedTemporalObservations) else predictions
+        matches = _temporal_label_matches(exact_y, labels, paired=True)
+        return np.ones_like(matches), matches
+    if predictions.dtype.kind in 'biufO':
+        truth = np.asarray(exact_y)
+        # Two integral IDs can lie outside any common native integer
+        # dtype. Validate the metric's integer-label domain first, then
+        # compare the boxed observations using their scalar semantics.
+        if 'O' in (predictions.dtype.kind, truth.dtype.kind):
+            truth_kind, prediction_kind = _integral_id_kind(truth), _integral_id_kind(predictions)
+            if truth_kind and prediction_kind:
+                left, right = column_or_1d(truth), column_or_1d(predictions)
+                check_consistent_length(left, right)
+                if truth_kind == prediction_kind == 'plain':
+                    matches = np.fromiter((int(a) == int(b) for a, b in zip(left, right)),
+                                          dtype=bool, count=len(left))
+                else:
+                    matches = exact_label_matches(left, right, value_source=y, label_source=predicted)
+                return np.ones_like(matches), matches
+        wide = ('uint64', 'int64')
+        mixed = ((predictions.dtype.name in wide and truth.dtype.kind == 'f')
+                 or (truth.dtype.name in wide and predictions.dtype.kind == 'f'))
+        if mixed:
+            # Mixed comparisons can round either the prediction or the truth.
+            # Keep sklearn's normal validation for continuous and nonfinite data.
+            if truth.dtype.kind == 'f':
+                integers, floats, float_source = predictions, truth, exact_y
+            else:
+                integers, floats, float_source = truth, predictions, result
+            if np.isfinite(floats).all() and (floats == np.trunc(floats)).all():
+                matches = _mixed_id_matches(integers, floats, float_source)
+                return np.ones_like(matches), matches
+    # sklearn attaches dtype metadata while checking class labels. NumPy's
+    # variable-width strings cannot carry that metadata. Object arrays
+    # keep the original string values, including trailing NULs.
+    if isinstance(exact_y, np.ndarray):
+        exact_y = _comparison_labels(exact_y)
+    return exact_y, _comparison_labels(predictions)
+
+
 class ExactLabelClassifierMixin(ClassifierMixin):
     """ClassifierMixin accuracy with exact integer class IDs."""
 
     def score(self, X, y, sample_weight=None):
         """Return mean accuracy on the given test data and labels."""
-        y, exact_y = _label_source_and_target(y, 'score')
-        predicted, result = _label_source_and_target(self.predict(X), 'score')
-        exact_y, result = _temporal_comparison_targets(exact_y, result)
-        predictions = np.asarray(result)
-        if isinstance(exact_y, _SparseTextObservations) and (predictions.dtype.kind in 'UST'
-                or _integral_id_kind(predictions)
-                or predictions.dtype.kind == 'O' and _all_sparse_text(predictions.flat, 'score')):
-            left, right = column_or_1d(exact_y), column_or_1d(predictions)
-            check_consistent_length(left, right)
-            matches = exact_label_matches(left, right, label_source=predicted)
-            return accuracy_score(np.ones_like(matches), matches, sample_weight=sample_weight)
-        if predictions.dtype.kind in 'Mm' and not isinstance(exact_y, np.ndarray):
-            truth = np.asarray(exact_y)
-            if truth.dtype.kind in 'Mm':
-                exact_y = truth
-        if (isinstance(exact_y, _MixedTemporalObservations) or isinstance(result, _MixedTemporalObservations)
-                or (predictions.dtype.kind in 'Mm' and isinstance(exact_y, np.ndarray)
-                    and exact_y.dtype.kind in 'Mm')):
-            labels = result if isinstance(result, _MixedTemporalObservations) else predictions
-            matches = _temporal_label_matches(exact_y, labels, paired=True)
-            return accuracy_score(np.ones_like(matches), matches, sample_weight=sample_weight)
-        if predictions.dtype.kind in 'biufO':
-            truth = np.asarray(exact_y)
-            # Two integral IDs can lie outside any common native integer
-            # dtype. Validate the metric's integer-label domain first, then
-            # compare the boxed observations using their scalar semantics.
-            if 'O' in (predictions.dtype.kind, truth.dtype.kind):
-                truth_kind, prediction_kind = _integral_id_kind(truth), _integral_id_kind(predictions)
-                if truth_kind and prediction_kind:
-                    left, right = column_or_1d(truth), column_or_1d(predictions)
-                    check_consistent_length(left, right)
-                    if truth_kind == prediction_kind == 'plain':
-                        matches = np.fromiter((int(a) == int(b) for a, b in zip(left, right)),
-                                              dtype=bool, count=len(left))
-                    else:
-                        matches = exact_label_matches(left, right, value_source=y, label_source=predicted)
-                    return accuracy_score(np.ones_like(matches), matches, sample_weight=sample_weight)
-            wide = ('uint64', 'int64')
-            mixed = ((predictions.dtype.name in wide and truth.dtype.kind == 'f')
-                     or (truth.dtype.name in wide and predictions.dtype.kind == 'f'))
-            if mixed:
-                # Mixed comparisons can round either the prediction or the truth.
-                # Keep sklearn's normal validation for continuous and nonfinite data.
-                if truth.dtype.kind == 'f':
-                    integers, floats, float_source = predictions, truth, exact_y
-                else:
-                    integers, floats, float_source = truth, predictions, result
-                if np.isfinite(floats).all() and (floats == np.trunc(floats)).all():
-                    return _accuracy_for_mixed_ids(integers, floats, float_source, sample_weight)
-        # sklearn attaches dtype metadata while checking class labels. NumPy's
-        # variable-width strings cannot carry that metadata. Object arrays
-        # keep the original string values, including trailing NULs.
-        if isinstance(exact_y, np.ndarray):
-            exact_y = _comparison_labels(exact_y)
-        return accuracy_score(exact_y, _comparison_labels(predictions), sample_weight=sample_weight)
+        truth = _label_source_and_target(y, 'score')
+        operands = _accuracy_targets(truth, self.predict(X))
+        return accuracy_score(*operands, sample_weight=sample_weight)
 
 
 def _refused_real_conversion(value):

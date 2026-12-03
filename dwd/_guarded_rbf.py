@@ -8,9 +8,20 @@ import math
 from contextlib import nullcontext
 import numpy as np
 from scipy.sparse import issparse
-from sklearn.metrics.pairwise import check_pairwise_arrays, euclidean_distances
-from sklearn.utils.extmath import row_norms, safe_sparse_dot
+from sklearn.metrics import pairwise
+from sklearn.metrics.pairwise import euclidean_distances
+from sklearn.utils import check_array, extmath
+from sklearn.utils.extmath import safe_sparse_dot
 from ._direct_rbf import _rbf_from_validated_features, _pair_coordinates
+
+# Historical fitted policies can require these exact evaluators. New fits
+# use check_array and DWD's squared row norms even if the old names disappear.
+check_pairwise_arrays = getattr(pairwise, 'check_pairwise_arrays', None)
+row_norms = getattr(extmath, 'row_norms', None)
+_IMPORTED_HELPERS = (row_norms, check_pairwise_arrays, safe_sparse_dot, euclidean_distances)
+OWNED_NORM_FIRST = 'owned_guarded_norm_sum_v1'
+OWNED_SEQUENTIAL = 'owned_guarded_sklearn_v1'
+OWNED_MODES = (OWNED_NORM_FIRST, OWNED_SEQUENTIAL)
 
 _EPS = np.finfo(float).eps
 _TINY = np.finfo(float).tiny
@@ -120,6 +131,26 @@ def _apply_pairs(K, packed, X, Y, gamma, *, preserve_errors=False):
     return K
 
 
+def _owned_row_norms(X):
+    """Squared row norms of the estimator's canonical binary64 features."""
+    if not issparse(X):
+        return np.einsum('ij,ij->i', X, X)
+    # Sum each stored square in CSR order. An empty row keeps its zero.
+    # The distance guard handles overflowed norms from finite inputs.
+    result = np.zeros(X.shape[0], dtype=np.float64)
+    rows = np.repeat(np.arange(X.shape[0]), np.diff(X.indptr))
+    with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+        np.add.at(result, rows, np.square(X.data))
+    return result
+
+
+def _owned_dot(X, Y):
+    if issparse(X) and issparse(Y):
+        # Request the dense kernel block through the public sparse product API.
+        return safe_sparse_dot(X, Y.T, dense_output=True)
+    return X @ Y.T
+
+
 def guarded_rbf(X, Y, *, gamma=None, x_norm=None, mode='sklearn', self_kernel=False,
                 preserve_errors=False):
     """Evaluate qualified, validated/canonical named RBF inputs only.
@@ -131,14 +162,21 @@ def guarded_rbf(X, Y, *, gamma=None, x_norm=None, mode='sklearn', self_kernel=Fa
     masks. This does not promise identical event counts or scalar exp rounding
     across the historical and policy-aware routes.
     """
-    X, Y = check_pairwise_arrays(X, Y)
+    if mode in OWNED_MODES:
+        same = X is Y or Y is None
+        X = check_array(X, dtype=np.float64, accept_sparse='csr')
+        Y = X if same else check_array(Y, dtype=np.float64, accept_sparse='csr')
+        if X.shape[1] != Y.shape[1]:
+            raise ValueError('Gaussian kernel inputs must have the same number of features.')
+    else:
+        X, Y = check_pairwise_arrays(X, Y)
     return _guarded_rbf_validated(X, Y, gamma=gamma, x_norm=x_norm, mode=mode,
                                  self_kernel=self_kernel, preserve_errors=preserve_errors)
 
 
 def _guarded_rbf_validated(X, Y, *, gamma=None, x_norm=None, mode='sklearn',
                            self_kernel=False, preserve_errors=False):
-    """Private core for inputs qualified by the original public validator."""
+    """Construct a guarded Gaussian from the policy's validated feature pair."""
     gamma = 1.0 / X.shape[1] if gamma is None else float(gamma)
     if gamma == 0.0:
         return np.ones((X.shape[0], Y.shape[0]), dtype=float)
@@ -148,15 +186,25 @@ def _guarded_rbf_validated(X, Y, *, gamma=None, x_norm=None, mode='sklearn',
     arithmetic = (np.errstate(over='ignore', invalid='ignore', under='ignore')
                   if ordinary else nullcontext())
     with arithmetic:
-        x_norm = row_norms(X, squared=True) if x_norm is None else x_norm
-        y_norm = x_norm if Y is X else row_norms(Y, squared=True)
-        if mode == 'norm_sum':
-            K = safe_sparse_dot(X, Y.T, dense_output=True)
+        owned = mode in OWNED_MODES
+        norm_first = mode in ('norm_sum', OWNED_NORM_FIRST)
+        if x_norm is None:
+            x_norm = _owned_row_norms(X) if owned else row_norms(X, squared=True)
+        y_norm = x_norm if Y is X else (_owned_row_norms(Y) if owned else row_norms(Y, squared=True))
+        if norm_first or owned:
+            K = _owned_dot(X, Y) if owned else safe_sparse_dot(X, Y.T, dense_output=True)
             K *= -2.0
-            for start in range(0, len(x_norm), 128):
-                stop = min(start + 128, len(x_norm))
-                K[start:stop] += x_norm[start:stop, None] + y_norm[None, :]
+            if norm_first:
+                for start in range(0, len(x_norm), 128):
+                    stop = min(start + 128, len(x_norm))
+                    K[start:stop] += x_norm[start:stop, None] + y_norm[None, :]
+            else:
+                # Match the binary64 Euclidean ordering of the fitted family.
+                K += x_norm[:, None]
+                K += y_norm[None, :]
             np.maximum(K, 0.0, out=K)
+            if not norm_first and X is Y:
+                np.fill_diagonal(K, 0.0)
         else:
             # The public distance validator rejects supplied overflowed norms,
             # although finite features are valid. Let its original internal
@@ -172,7 +220,7 @@ def _guarded_rbf_validated(X, Y, *, gamma=None, x_norm=None, mode='sklearn',
         _apply_pairs(K, packed, X, Y, gamma, preserve_errors=True)
     else:
         _apply_pairs(K, packed, X, Y, gamma)
-    if mode == 'norm_sum' and self_kernel:
+    if norm_first and self_kernel:
         for start in range(0, len(K), 128):
             stop = min(start + 128, len(K))
             block = K[start:stop, start:stop]
@@ -181,3 +229,9 @@ def _guarded_rbf_validated(X, Y, *, gamma=None, x_norm=None, mode='sklearn',
             K[stop:, start:stop] = K[start:stop, stop:].T
         np.fill_diagonal(K, 1.0)
     return K
+
+
+_ORIGINAL_GUARDED_RBF = guarded_rbf
+_THREADED_KERNEL_BINDINGS = tuple(
+    (fn.__name__, fn, fn.__code__)
+    for fn in (_owned_row_norms, _owned_dot, _packed_flags, _apply_pairs))

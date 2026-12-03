@@ -5,7 +5,10 @@ No positive eigenvalues are discarded and no intercept penalty is introduced.
 This private implementation is shared by the public sklearn estimator.
 """
 from time import perf_counter
-from types import MappingProxyType
+from importlib import import_module
+from types import BuiltinFunctionType, MappingProxyType, ModuleType
+import math
+import sys
 from math import fsum
 
 import numpy as np
@@ -31,6 +34,24 @@ from ._compensated_residual import _products, _fsum
 from ._kernel_mm_recovery import KernelMMRecovery
 from ._kernel_recovery import ConstrainedSolveFailure, MMRecoveryExhausted
 from ._residual_worker_scope import scoped_residual_workers
+from . import _stationarity_bounds
+
+# A blocked optional reporting module must leave the historical solver usable.
+# Resolve the registered module directly even when the package attribute differs.
+try:
+    _feature_report_optimization = import_module('._feature_report_optimization', __package__)
+except ImportError:
+    _feature_report_optimization = None
+_ORIGINAL_REPORTING_POLICY = (
+    _feature_report_optimization.__dict__.get('_ORIGINAL_REPORTING_POLICY')
+    if type(_feature_report_optimization) is ModuleType else None)
+
+_affine_scores = sys.modules[__package__ + '._affine_scores']
+_kernel_scores = sys.modules[__package__ + '._kernel_scores']
+_compiled_scores = sys.modules.get(__package__ + '._compiled_scores')
+_compiled_residual = (_compiled_scores.__dict__.get('_compiled_residual')
+                      if type(_compiled_scores) is ModuleType else None)
+gen_dwd = sys.modules[__package__ + '.gen_dwd']
 
 
 def _scalar(value, name, *, positive=False):
@@ -172,6 +193,137 @@ def _check_initial_quadratic(K, alpha):
     return scores, computed, float(bound), details
 
 
+if type(_ORIGINAL_REPORTING_POLICY) is tuple and len(_ORIGINAL_REPORTING_POLICY) == 2:
+    _REPORT_FUNCTIONS = tuple(
+        (module, name, _feature_report_optimization._function_token(getattr(module, name)))
+        for module, names in (
+            (sys.modules[__name__], ('_nonnegative_quadratic',)),
+            (gen_dwd, ('V_grad', '_validate_q')),
+        ) for name in names)
+    _REPORT_NUMPY = tuple(
+        (name, getattr(np, name), _feature_report_optimization._numpy_body_token(getattr(np, name)))
+        for name in ('sqrt', 'min', 'max', 'sum', 'full', 'count_nonzero',
+                     'array', 'maximum', 'diff'))
+    _REPORT_PLATFORM = _feature_report_optimization._REPORT_PLATFORM
+    _REPORT_PLATFORM_FUNCTIONS = tuple(
+        (name, _feature_report_optimization._function_token(_REPORT_PLATFORM.__dict__.get(name)))
+        for name in ('machine', 'uname')) if type(_REPORT_PLATFORM) is ModuleType else ()
+else:
+    _ORIGINAL_REPORTING_POLICY = None
+_REPORT_ALIASES = tuple((name, np.__dict__.get(name)) for name in (
+    'result_type', 'copyto', 'where', 'may_share_memory', 'bool_', 'intp', 'inf',
+    'ndarray', 'float64', 'dtype', 'errstate', 'geterr'))
+_REPORT_ACCEL = (_compiled_residual.__dict__.get('_TRUSTED_ACCEL')
+                 if type(_compiled_residual) is ModuleType else None)
+_REPORT_PACKAGE = sys.modules.get(__package__)
+_REPORT_ARRAY_TYPE = np.ndarray
+_AFFINE_FACADE_NAME = __package__ + '._compiled_affine_scores'
+
+
+def _standard_reporting_scorers():
+    """Follow the same relative imports and loader bindings as the two scorers."""
+    bindings = _feature_report_optimization
+    package = sys.modules.get(__package__)
+    # Keep the historical first import (and any import hooks) inside affine
+    # reporting. A cold process can screen later reports once the façade exists.
+    affine_facade = sys.modules.get(_AFFINE_FACADE_NAME)
+    if (type(package) is not ModuleType or package is not _REPORT_PACKAGE
+            or package.__dict__.get('_affine_scores') is not _affine_scores
+            or package.__dict__.get('_kernel_scores') is not _kernel_scores
+            or package.__dict__.get('_compiled_affine_scores') is not affine_facade
+            or not bindings._standard_modules((affine_facade,))
+            or _compiled_scores.__dict__.get('_arithmetic') is not bindings._arithmetic
+            or affine_facade.__dict__.get('_arithmetic') is not bindings._arithmetic
+            or type(_REPORT_ACCEL) is not ModuleType
+            or _compiled_residual.__dict__.get('_ACCEL') is not _REPORT_ACCEL):
+        return False
+    # The native check calls platform.machine(), which delegates to uname().
+    # Inspect both before any extra platform lookup; a cold uname may call OS hooks.
+    platform = _compiled_scores.__dict__.get('platform')
+    if (type(platform) is not ModuleType or platform is not _REPORT_PLATFORM
+            or platform.__dict__.get('_uname_cache') is None
+            or type(platform.__dict__['_uname_cache']) is not platform.__dict__.get('uname_result')
+            or not all(bindings._matches_function(platform.__dict__.get(name), token)
+                       and bindings._definition(platform, name, token[0])
+                       for name, token in _REPORT_PLATFORM_FUNCTIONS)):
+        return False
+    # The shared native-reporting check verifies both façade loaders, the
+    # cached affine entry, the array and platform helpers, and score arithmetic.
+    policy = bindings.__dict__.get('_native_feature_reporting_available')
+    original, code = _ORIGINAL_REPORTING_POLICY
+    if (policy is not original or policy.__code__ is not code
+            or policy.__defaults__ is not None or policy.__kwdefaults__ is not None
+            or not policy('joint', compensated_kernel_matvec, affine_scores)):
+        return False
+    raw = _REPORT_ACCEL.__dict__.get('score_rows')
+    if (type(raw) is not BuiltinFunctionType or raw.__self__ is not _REPORT_ACCEL
+            or raw.__name__ != 'score_rows' or raw.__module__ != __package__ + '._residual_accel'
+            or not _affine_scores._round_to_nearest_now()):
+        return False
+    try:
+        bindings._arithmetic._gradual_underflow()
+    except FloatingPointError:
+        return False
+    return True
+
+
+def _standard_numpy_dispatcher(name):
+    # On different NumPy releases these C operations can be directly exposed
+    # or wrapped in NumPy's array-function dispatcher.
+    entry = np.__dict__.get(name)
+    if type(entry) is _feature_report_optimization._NUMPY_DISPATCHER:
+        entry = getattr(entry, '__wrapped__', None)
+    return (type(entry) is BuiltinFunctionType and entry.__name__ == name
+            and entry.__module__ in ('numpy', 'numpy._core._multiarray_umath',
+                                     'numpy.core._multiarray_umath'))
+
+
+def _stationarity_hooks_unchanged():
+    """Only skip calls on the ordinary, unobserved reporting arithmetic path."""
+    bindings = _feature_report_optimization
+    return (_ORIGINAL_REPORTING_POLICY is not None
+            and _compiled_scores is bindings._REPORT_COMPILED
+            and _compiled_residual is bindings._REPORT_RESIDUAL
+            and np is bindings._NUMPY_MODULE and math is bindings._MATH_MODULE
+            and bindings._standard_modules((gen_dwd, _compiled_scores,
+                                            _compiled_residual, _stationarity_bounds))
+            and sys.getprofile() is None and sys.gettrace() is None
+            and (not hasattr(sys, 'monitoring') or
+                 all(sys.monitoring.get_tool(i) is None for i in range(6)))
+            and affine_scores is _affine_scores.affine_scores and V_grad is gen_dwd.V_grad
+            and _fsum is _affine_scores._fsum and _products is _affine_scores._products
+            and fsum is math.fsum is _affine_scores._TRUSTED_MATH_FSUM
+            and _reporting_kernel_matvec is _kernel_scores._reporting_kernel_matvec
+            and all(np.__dict__.get(name) is value for name, value in _REPORT_ALIASES)
+            and all(_standard_numpy_dispatcher(name) for name in
+                    ('result_type', 'copyto', 'where', 'may_share_memory'))
+            and all(type(f) is BuiltinFunctionType and f.__self__ is math and f.__name__ == name
+                    for name, f in (('frexp', math.frexp), ('ldexp', math.ldexp)))
+            and all(bindings._matches_function(module.__dict__.get(name), token)
+                    and bindings._definition(module, name, token[0])
+                    for module, name, token in _REPORT_FUNCTIONS)
+            and all(bindings._numpy_entry(*entry) for entry in _REPORT_NUMPY)
+            and _standard_reporting_scorers())
+
+
+def _screened_stationarity_margins(K, y, alpha, offset, q):
+    """Zero stands for any proved linear-branch margin, solely as input to V_grad."""
+    plateau = _stationarity_bounds.plateau_mask(K, y, alpha, offset, q)
+    if plateau is None:
+        return None
+    margins = np.zeros(len(y), dtype=float)
+    active = (~plateau).nonzero()[0]
+    if active.size:
+        # Preserve original row order and joint intercept summation on every
+        # unresolved row. Avoid making an active_rows × n copy of the Gram matrix.
+        with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+            split = _affine_scores._split_operand(alpha)
+        _affine_scores._expanded_dense_rows(K, alpha, float(offset), active, split, margins,
+                                            np.zeros(len(y), dtype=bool), reporting=True)
+        margins[active] *= y[active]
+    return margins
+
+
 def _final_stationarity(K, y, alpha, offset, lambd, q):
     """Evaluate the original gradient without subtracting large kernel actions.
 
@@ -182,11 +334,48 @@ def _final_stationarity(K, y, alpha, offset, lambd, q):
     regularizer products. These are floating-point estimates, not interval
     certificates, and do not change any stopping or acceptance tolerance.
     """
-    margins = y * affine_scores(K, alpha, offset, policy='compensated', _reporting=True)
+    margins = None
+    screen = False
+    large_dense = (type(K) is _REPORT_ARRAY_TYPE and K.ndim == 2
+                   and K.shape[0] >= _stationarity_bounds.MIN_ROWS)
+    if large_dense and _AFFINE_FACADE_NAME not in sys.modules:
+        # Keep the first lazy import and its exceptions at the historical call.
+        # The kernel-gradient bound may still apply later in this same report.
+        margins = y * affine_scores(K, alpha, offset, policy='compensated', _reporting=True)
+    try:
+        # Short-circuit small fits before inspecting arithmetic bindings.
+        screen = (large_dense and _stationarity_hooks_unchanged()
+                  and _stationarity_bounds.eligible_inputs(K, y, alpha, offset, lambd, q))
+        if screen and margins is None:
+            margins = _screened_stationarity_margins(K, y, alpha, offset, q)
+    except MemoryError as error:
+        # The dispatcher handles its recoverable allocation failures itself.
+        # An escaping worker failure must survive the outer scratch retry,
+        # including a submission whose workers could not be proved retired.
+        worker_module = sys.modules.get(__package__ + '._wide_score_workers')
+        worker_code = (vars(worker_module).get('_TILE_DISPATCH_CODE')
+                       if type(worker_module) is ModuleType else None)
+        tb = BaseException.__traceback__.__get__(error)
+        while tb is not None:
+            if tb.tb_frame.f_code is worker_code:
+                raise
+            tb = tb.tb_next
+        # Release optional scratch before retrying the compensated calculation.
+        screen = False
+    if margins is None:
+        margins = y * affine_scores(K, alpha, offset, policy='compensated', _reporting=True)
     z = y * V_grad(margins, q=q) / len(y)
     high, low = _products(np.full(len(y), 2 * lambd, dtype=float), alpha)
     w = np.array([_fsum([float(a), float(b), float(c)])
                   for a, b, c in zip(z, high, low)])
+    if screen:
+        try:
+            bias = _fsum(z.tolist())
+            if _stationarity_bounds.intercept_dominates(K, w, bias):
+                return {'rkhs_gradient_norm': abs(bias), 'gradient_inf_norm': abs(bias),
+                        'intercept_gradient': bias}
+        except MemoryError:
+            pass
     Kw = _reporting_kernel_matvec(K, w)
     high, low = _products(w, Kw)
     raw = _fsum(high.tolist() + low.tolist())

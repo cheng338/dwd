@@ -20,7 +20,7 @@ dependencies = [
 ]
 requires-python=">=3.11"
 readme = 'README.md'
-license = "MIT AND Python-2.0.1"
+license = "MIT AND Python-2.0.1 AND BSD-3-Clause"
 license-files = ["LICENSE.txt", "dwd/CPYTHON-LICENSE.txt"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -42,6 +42,7 @@ description = "Distance Weighted Discrimination for Python"
 dynamic = ['version']
 
 [project.optional-dependencies]
+plot = ["matplotlib>=3.7.3"]
 socp = [
     "cvxpy>=1.6.7",
     "clarabel>=0.11.0",

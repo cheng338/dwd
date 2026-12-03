@@ -6,11 +6,18 @@ import pytest
 from scipy import sparse
 from sklearn.base import ClassifierMixin, clone, is_classifier
 from sklearn.utils import get_tags
+from sklearn.utils.estimator_checks import (
+    check_classifier_not_supporting_multiclass,
+    check_classifiers_regression_target,
+    check_fit2d_1sample,
+    check_n_features_in_after_fitting,
+)
 from sklearn.utils.extmath import safe_sparse_dot
 
+from dwd._validation import _binary_class_error, _feature_count_error
 from dwd.gen_dwd import GenDWD, GenDWDCV
 from dwd.gen_kern_dwd import KernGDWD, KernGDWDCV
-from dwd.kern_md import KernMD
+from dwd.kern_md import KernMD, kern_md
 from dwd.kernel_utils import KernelScaler
 
 
@@ -163,7 +170,11 @@ def test_kernel_scaler_remains_a_dense_transformer():
     assert not is_classifier(obj)
     assert tags.classifier_tags is None
     assert tags.input_tags.sparse is False
+    assert tags.input_tags.pairwise is False
     assert tags.transformer_tags is not None
+    obj.fit(np.eye(3))
+    with pytest.raises(ValueError, match='fitted square shape'):
+        obj.transform(np.ones((2, 3)))
 
 
 @pytest.fixture
@@ -222,3 +233,133 @@ def test_binary_cv_tag_corresponds_to_multiclass_refusal(cls, small_binary_data)
     assert get_tags(obj).classifier_tags.multi_class is False
     with pytest.raises(ValueError, match='exactly two classes'):
         obj.fit(X, np.array([0, 1, 2, 0, 1, 2]))
+
+
+@pytest.mark.parametrize('check', (
+    check_n_features_in_after_fitting,
+    check_classifiers_regression_target,
+    check_classifier_not_supporting_multiclass,
+    check_fit2d_1sample,
+))
+def test_sklearn_classifier_input_diagnostics(classifier_class, check):
+    estimator = classifier_class()
+    if classifier_class in (GenDWDCV, KernGDWDCV):
+        # A single candidate is sufficient to reach the fitted prediction path.
+        estimator.set_params(lambd_vals=(1.0,), q_vals=(1.0,), cv=2)
+    if classifier_class is KernGDWD:
+        estimator.set_params(kernel='rbf')
+    check(classifier_class.__name__, estimator)
+
+
+@pytest.mark.parametrize('cls', (GenDWD, KernGDWD, KernMD))
+@pytest.mark.parametrize('classes,dtype', (
+    ((0.2, 0.7), float),
+    ((2**53, 2**53 + 1), object),
+))
+def test_binary_label_diagnostics_preserve_exact_classes(cls, classes, dtype, small_binary_data):
+    X, signs = small_binary_data
+    y = np.array([classes[int(s > 0)] for s in signs], dtype=dtype)
+    fitted = cls().fit(X, y)
+    assert fitted.classes_.tolist() == list(classes)
+    assert fitted.predict(X).tolist() == y.tolist()
+
+
+@pytest.mark.parametrize('cls', (GenDWD, KernMD))
+def test_feature_width_diagnostic_uses_legacy_fitted_shape(cls, small_binary_data):
+    X, y = small_binary_data
+    fitted = cls().fit(X, y)
+    del fitted.n_features_in_
+    assert fitted.predict(X).tolist() == y.tolist()
+    message = rf'X has 1 features, but {cls.__name__} is expecting 2 features as input'
+    with pytest.raises(ValueError, match=message):
+        fitted.predict(X[:, :1])
+
+
+def test_repeated_class_is_reported_as_one_class(small_binary_data):
+    X, y = small_binary_data
+    with pytest.raises(ValueError, match=r'\b(one|1) class\b') as error:
+        KernMD().fit(X, np.ones_like(y))
+    assert 'one sample' not in str(error.value) and '1 sample' not in str(error.value)
+
+
+def test_integral_float_multiclass_target_is_not_called_continuous(small_binary_data):
+    X, _ = small_binary_data
+    with pytest.raises(ValueError, match='Only binary classification is supported') as error:
+        KernMD().fit(X, np.array([1., 2., 3., 1., 2., 3.]))
+    assert 'continuous' not in str(error.value).lower()
+
+
+def test_rejected_fit_observes_classes_and_count_once(small_binary_data):
+    observations = []
+
+    class Labels:
+        def __len__(self):
+            observations.append('count')
+            return 3
+
+    class ObservedGenDWD(GenDWD):
+        def __getattribute__(self, name):
+            if name == 'classes_':
+                observations.append('classes_')
+                return Labels()
+            return super().__getattribute__(name)
+
+    X, _ = small_binary_data
+    estimator = ObservedGenDWD()
+    with pytest.raises(ValueError, match='exactly two classes'):
+        estimator.fit(X, np.array([0, 1, 2, 0, 1, 2]))
+    assert observations == ['classes_', 'count']
+    assert 'classes_' not in vars(estimator)
+
+
+def test_class_diagnostic_skips_nonvector_representatives(small_binary_data):
+    class MatrixClasses(GenDWD):
+        def __getattribute__(self, name):
+            value = super().__getattribute__(name)
+            return value.reshape(-1, 2) if name == 'classes_' else value
+
+    X, _ = small_binary_data
+    with pytest.raises(ValueError, match='exactly two classes') as error:
+        MatrixClasses().fit(X, np.arange(len(X)) + 0.5)
+    assert 'continuous' not in str(error.value)
+
+
+def test_diagnostics_do_not_format_custom_counts():
+    class Count(int):
+        def __format__(self, spec):
+            raise RuntimeError('custom count formatting')
+
+    assert 'exactly two classes' in str(_binary_class_error('DWD', None, Count(3)))
+    for observed, expected in ((Count(1), 2), (1, Count(2))):
+        assert str(_feature_count_error(GenDWD(), observed, expected)) == (
+            'Feature count differs from training data.')
+
+
+def test_kernel_mean_difference_diagnostic_avoids_custom_dtype_equality():
+    class Guard(type):
+        __hash__ = type.__hash__
+
+        def __eq__(cls, other):
+            raise RuntimeError('custom scalar type comparison')
+
+    class Record(np.void, metaclass=Guard):
+        pass
+
+    labels = np.array([(1,), (2,), (3,)], dtype=np.dtype((Record, [('n', 'i4')])))
+    with pytest.raises(ValueError, match='exactly two classes'):
+        kern_md(np.eye(3), labels)
+
+
+def test_feature_diagnostic_does_not_invoke_custom_name_hooks():
+    class Name(str):
+        def __format__(self, spec):
+            raise RuntimeError('custom class name formatting')
+
+    class NameGuard(type):
+        @property
+        def __name__(cls):
+            raise RuntimeError('custom metaclass name lookup')
+
+    estimator = NameGuard(Name('GuardedEstimator'), (), {})()
+    assert str(_feature_count_error(estimator, 1, 2)) == (
+        'X has 1 features, but GuardedEstimator is expecting 2 features as input.')

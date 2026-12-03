@@ -11,6 +11,7 @@ POLICY = "norm_first_v1"
 
 
 def qualified(estimator, features=None):
+    """Check norm-first provenance for an already eligible Gaussian."""
     from . import gen_kern_dwd as model
     if (type(estimator) is not model._ORIGINAL_KERNGDWD_TYPE
             or estimator.rbf_computation != 'standard'
@@ -32,7 +33,5 @@ def qualified(estimator, features=None):
             or type(features) not in (np.ndarray, csr_matrix, csr_array)
             or features.dtype != np.dtype(float)):
         return False
-    from ._prediction_norms import (_common_evaluator_helpers_ok,
-                                    standard_kernel_sources_ok)
-    return (estimator._guarded_rbf_eligible() and standard_kernel_sources_ok()
-            and _common_evaluator_helpers_ok('guarded_sklearn_rel_v2'))
+    from . import _guarded_rbf
+    return _guarded_rbf.guarded_rbf is _guarded_rbf._ORIGINAL_GUARDED_RBF

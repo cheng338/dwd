@@ -3,7 +3,7 @@ from copy import deepcopy
 import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils import check_array
-from dwd._validation import (_comparison_labels, _sorted_class_labels, check_real_X_y,
+from dwd._validation import (_binary_class_error, _comparison_labels, _sorted_class_labels, check_real_X_y,
                              exact_sparse_uint64_target, require_real)
 
 from dwd.kernel_utils import KernelClfMixin
@@ -75,8 +75,9 @@ def kern_md(K, y, naive_bayes=False):
     labels = np.unique(y)
     if K.shape[0] != K.shape[1] or y.ndim != 1 or len(y) != K.shape[0]:
         raise ValueError('K must be square with one row per label.')
-    if len(labels) != 2:
-        raise ValueError('Kernel mean difference requires exactly two classes.')
+    class_count = len(labels)
+    if class_count != 2:
+        raise _binary_class_error('Kernel mean difference', labels, class_count)
 
     # Training-only normalization would give inconsistent query scores.
     if naive_bayes:
@@ -89,8 +90,10 @@ def kern_md(K, y, naive_bayes=False):
     # object comparison loop, including their custom scalar equality.
     pos_ind = y == labels[1:2]
     neg_ind = y == labels[:1]
-    n_pos = sum(pos_ind)
-    n_neg = sum(neg_ind)
+    # Keep NumPy scalar promotion for the intercept, including float32 K.
+    # Use 64-bit counts so their squares fit on platforms with 32-bit int_.
+    n_pos = np.int64(np.count_nonzero(pos_ind))
+    n_neg = np.int64(np.count_nonzero(neg_ind))
 
     y_tilde = (pos_ind / n_pos) - (neg_ind / n_neg)
     # The RKHS normal is mean(phi(X_pos)) - mean(phi(X_neg)). Multiplying

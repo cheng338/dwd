@@ -10,7 +10,6 @@ from weakref import WeakKeyDictionary
 import numpy as np
 import pytest
 from joblib import effective_n_jobs, parallel_config
-from joblib._parallel_backends import MultiprocessingBackend
 from sklearn.base import BaseEstimator
 from sklearn.dummy import DummyRegressor
 from sklearn.model_selection import GridSearchCV, KFold, ParameterGrid
@@ -660,7 +659,8 @@ class _MethodReducerSearch(_ReducerScoredSearch):
         return _reduce_search_fields(self, vars(self).copy())
 
 
-@pytest.mark.parametrize('reducer', ['method', 'copyreg', 'queue', 'queue-replaced', 'loky'])
+@pytest.mark.parametrize('reducer', ['method', 'copyreg', 'queue', 'queue-replaced',
+                                     'queue-replaced-without-default-hook', 'loky'])
 def test_custom_search_reducer_preserves_fields_and_fold_alias(tmp_path, monkeypatch, reducer):
     X = np.arange(8)[:, None]
     order = np.array([[2, 4, 1, 3], [7, 0, 6, 5]])
@@ -671,6 +671,12 @@ def test_custom_search_reducer_preserves_fields_and_fold_alias(tmp_path, monkeyp
         from joblib.externals.loky.backend import reduction
 
         monkeypatch.setitem(reduction._dispatch_table, cls, _reduce_search_fields)
+    elif reducer == 'queue-replaced-without-default-hook':
+        from joblib.parallel import MultiprocessingBackend
+
+        for owner in MultiprocessingBackend.__mro__:
+            if 'start_call' in vars(owner):
+                monkeypatch.delattr(owner, 'start_call')
 
     mapped = _private_mapping(tmp_path, 'reducer-folds', order)
     try:
@@ -682,18 +688,16 @@ def test_custom_search_reducer_preserves_fields_and_fold_alias(tmp_path, monkeyp
             search.parent_pid = os.getpid()
             search.scoring = search.score_fields
             if reducer.startswith('queue'):
-                backend = MultiprocessingBackend()
-                options = {}
-                if reducer == 'queue':
-                    backend = MultiprocessingBackend(forward_reducers={cls: _reduce_search_fields})
-                else:
-                    def install_queue_reducer():
-                        queue = backend._pool._inqueue
-                        queue._reducers = {**queue._reducers, cls: _reduce_search_fields}
-                    monkeypatch.setattr(backend, 'start_call', install_queue_reducer)
+                backend = 'multiprocessing'
+                options = {'forward_reducers': {cls: _reduce_search_fields}} if reducer == 'queue' else {}
             else:
                 backend, options = 'loky', {'inner_max_num_threads': 1}
-            with parallel_config(backend=backend, max_nbytes=32, **options):
+            with parallel_config(backend=backend, max_nbytes=32, **options) as config:
+                if reducer.startswith('queue-replaced'):
+                    def install_queue_reducer():
+                        queue = config['backend']._pool._inqueue
+                        queue._reducers = {**queue._reducers, cls: _reduce_search_fields}
+                    monkeypatch.setattr(config['backend'], 'start_call', install_queue_reducer, raising=False)
                 assert fit(search, X, X[:, 0]) is search
             for fold in (0, 1):
                 np.testing.assert_array_equal(search.cv_results_[f'split{fold}_test_score'], [0., 1.])

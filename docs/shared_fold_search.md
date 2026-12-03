@@ -44,9 +44,10 @@ configuration uses the ordinary search route.
 
 ## Eligible configurations and fallback
 
-Shared snapshots apply to an exact `GridSearchCV` with an exact `KernMD`,
-the explicit Python integer `n_jobs=1`, `scoring=None` or `'accuracy'`, and
-Boolean `refit`. The default `n_jobs=None` takes the ordinary search route
+Shared snapshots apply to an exact `GridSearchCV` with a recognized sklearn
+`fit` method, an exact `KernMD`, the explicit Python integer `n_jobs=1`,
+`scoring=None` or `'accuracy'`, and Boolean `refit`. The default
+`n_jobs=None` takes the ordinary search route
 even when it runs serially. Use plain NumPy ndarrays for features, labels
 and indices. Supply a nonempty two-dimensional array of finite native-endian
 float64 features and a one-dimensional array of finite real numeric or
@@ -70,12 +71,29 @@ metadata routing, and fit parameters passed to the helper.
 Scikit-learn validates the search parameters and applies its scoring-error policy.
 The helper raises `TypeError` for objects other than `GridSearchCV` instances.
 
+Fold sharing has been checked with scikit-learn 1.6.1, 1.7.0, 1.8.0 and 1.9.1.
+On another release, DWD passes the public estimator and arrays to ordinary fold
+jobs. It also takes that route on a listed release if it cannot recognize the
+code that dispatches, splits or scores the folds. A dependency upgrade can
+therefore change search time. Inspect `search.shared_fold_info` to see which
+route ran.
+
+An unfamiliar joblib batch submission routine also disables fold sharing. A
+serial search with ordinary owning arrays and explicit owning fold indices
+can still run with its original backend. During fallback, DWD can pass the
+original folds and callbacks through ordinary candidate evaluation when it
+recognizes the active sequential or threading backend on the scikit-learn
+executor. Process workers require verified inputs or a recognized batch
+transport.
+
 ## Process-parallel fallback
 
-DWD 2.0.2 implements the worker handling described
-below and requires joblib 1.6.0 or later. DWD 2.0.1, whether installed from
-a released wheel or its source archive, passes fallback searches directly to
-`search.fit`.
+The worker handling below applies to this checkout and requires joblib 1.6.0
+or later. DWD 2.0.2 introduced preparation for process workers. For a
+replacement `fit` method, that release allowed process workers when the
+caller prepared the affected arrays. The current helper requires a
+shared-memory backend for an unfamiliar `fit` wrapper. DWD 2.0.1 passed
+fallback searches directly to `search.fit`.
 
 When the search is configured to use multiple worker processes on entry to the
 helper and uses the stock `GridSearchCV.fit` method, the helper snapshots
@@ -98,11 +116,30 @@ switches a serial search to process workers, make owning copies of affected
 mapped NumPy `X`, `y`, and direct array-valued fit parameters before calling the
 helper. It prepares supported explicit fold indices when scikit-learn selects
 the executor for candidate evaluation.
-On the fallback path, if you override or wrap `fit`, the helper calls that
-implementation. With process workers, give it owning copies of affected
-arrays and fold indices unless the override handles their transport. The process count follows
-joblib's integer conversion of an inherited `parallel_config(n_jobs=...)`
-setting.
+The process count follows joblib's integer conversion of an inherited
+`parallel_config(n_jobs=...)` setting.
+
+If a decorator or descriptor replaces sklearn's public `fit`, or if dynamic
+lookup makes the fit binding ambiguous, the helper requires a shared-memory
+backend throughout the call. A wrapper can change the worker count, folds or
+inputs before delegating, even if the search starts with `n_jobs=1`. Use
+`parallel_config(backend='threading')` or `parallel_config(backend='sequential')`
+and keep that backend active inside the wrapper and its callbacks. The helper
+then calls the wrapper once with the original features, targets and fit
+parameters. This also applies to an otherwise eligible serial `KernMD` search.
+
+A distinct custom `fit` supplied by a search instance or subclass receives
+its original arguments and controls its own worker transport. With recognized
+sklearn `fit` and an unfamiliar joblib implementation, simple process searches
+can still use the NumPy snapshots described above. Supply integer
+cross-validation, a standard scikit-learn splitter such as `KFold`,
+`StratifiedKFold` or `PredefinedSplit` with process-safe state, or reusable
+pairs of owning numeric fold indices. Standard group splitters can request
+`groups` under its original name or an alias, including when the executor
+changes. The helper checks the splitter's stored routing requests, configuration
+and yielded indices before submitting work to an unfamiliar executor. A search
+that requires callback-time preparation on that transport requires a
+shared-memory backend.
 
 **Pandas feature tables.** With the stock fit method and process workers,
 the helper prepares the affected storage in an exact pandas DataFrame supplied
@@ -236,14 +273,26 @@ If a search subclass uses a property or another descriptor to select
 The helper prepares supported explicit fold indices for the selected process
 workers without assigning a replacement method to the search.
 This preparation uses scikit-learn’s internal candidate evaluator. If the
-helper reports an unrecognized evaluator, use a direct serial search or make
-owning copies of the affected inputs and folds before fitting directly with
-process workers.
+helper cannot recognize the installed public fit, use it inside a threading
+or sequential backend as described above.
 
 The helper checks the outer fold container before scikit-learn collects it.
 When callbacks select new folds, it checks the selected container with the
 worker settings in effect at that point. It prepares the explicit fold rows
 using the executor scikit-learn selected for candidate evaluation.
+DWD checks the splitter scikit-learn actually constructs for explicit folds.
+Lists, tuples and iterators can produce different splitter classes. A
+previously checked scikit-learn record wrapper goes through the same checks.
+With unfamiliar storage, DWD checks the splitter’s stored
+data and the indices its public `split` method yields. If either check
+cannot establish safe process transport, use `n_jobs=1` or a threading backend.
+The same check applies to extra data on a previously constructed splitter.
+For example, it can still hold the original memory map after its fold
+indices have been copied into owning arrays. To use process workers in
+that case, construct a fresh splitter and scorer from the same owning indices.
+If extra splitter metadata includes a separate NumPy array of Python objects,
+the process check requires an owning, aligned, contiguous array. A view of
+that array requires serial execution or a threading backend.
 A nested joblib context inside the search can change the settings for new
 parallel work. Jobs submitted to the existing executor still use its backend.
 
@@ -446,7 +495,47 @@ policy's name, and the policy can weight scores by the lengths of the original
 folds. With `cv=splitter.split(X, y)`, the helper can prepare affected mapped
 indices after scikit-learn collects the explicit pairs. For a custom splitter
 that generates its own indices, use process-safe arrays in its `split`
-method. Custom metadata-routing objects retain their own behavior.
+method. For an unfamiliar splitter, the helper checks NumPy indices and the
+buffers of standard pandas Index and Series selectors when scikit-learn binds
+them to worker tasks. A worker scorer can also call the splitter's public
+`split` again. After scikit-learn collects the real splits, DWD checks the
+stored state of unfamiliar splitters used for evaluation or retained as the
+public or checked CV. This includes new state retained after the final yield.
+
+If splitting replaces or edits a public list or tuple of folds, its current
+records must also be safe to send to workers. This applies to the assignment
+arrays of a `PredefinedSplit` loaded with `joblib.load` as well. Use an owning
+copy when editing those assignments in a copy-on-write mapping.
+
+A search subclass can store its CV in an instance attribute or slot, or
+expose it with a property that directly returns that field. If a custom
+splitter or fold record can change the CV and the search computes it with a
+more complex getter, use `n_jobs=1` or a threading backend.
+If a splitter forwards its methods to another object, the helper checks
+the delegate's ordinary instance fields too.
+
+Splitter configuration can include an ordinary numeric DataFrame with simple
+row and column labels, NumPy's built-in random generators (including
+`default_rng`, `RandomState` and their standard bit generators), a
+`SeedSequence`, or a built-in repeated K-fold generator. Stored table
+buffers, user metadata and random seed data included in the generator's
+pickle are subject to the same process checks as fold arrays.
+The helper checks scikit-learn's group-routing requests, including aliases such
+as `set_split_request(groups='site')`, and configuration records
+that use ordinary object lookup and serialization. This includes their instance
+dictionaries, slots and stored class data. Simple annotations such as
+`order: int` and references back to the splitter are supported. Use owning
+copies for private mapped arrays in these records and in code that reads them.
+Locally defined dataclasses can carry additional class metadata with a custom
+serializer. Use a threading or sequential backend for such opaque state.
+
+Use owning numeric indices in those splitters, or a threading or sequential
+backend if the stored state cannot be verified. A splitter that edits a private
+numeric buffer in the parent's DataFrame can keep using that buffer. The
+standard worker serializer carries its edited values if the splitter also
+exposes it to a scorer. Supply owning copies of any external arrays captured
+by custom splitting code.
+Custom metadata-routing objects retain their own behavior.
 
 ### Scorers that inspect the folds
 
@@ -481,6 +570,18 @@ in-memory NumPy object array of folds, the index in the worker's
 `search.cv` and the scorer's copy can be distinct objects with the same
 values. Use row identifiers for scoring weights. If the scorer requires
 the original object's identity, fit with `GridSearchCV(..., n_jobs=1)`.
+
+When a joblib upgrade changes how its process queue stores the array
+reducers, DWD may be unable to preserve a scorer's reference to the edited
+indices. In that case the search raises before publishing scores or refitting
+a winner. Use `n_jobs=1`, or copy the indices after editing them and use
+the same owning arrays in both the folds and the scorer.
+The same guidance applies when a dispatcher rebuilds a batch and bypasses
+the step that preserves the scorer’s fold indices. Ordinary owning indices
+can still travel in a rebuilt batch.
+On a recognized queue, a custom array reducer can send the edited indices
+by value. For supported numeric indices, the worker checks the reconstructed
+shape, dtype and values against the parent's copy before it runs the batch.
 
 With an ordinary `GridSearchCV` and joblib's standard process serialization,
 a separately created scorer view, such as `priority = stacked_folds[0, 0, ::2]`,
@@ -714,9 +815,10 @@ duplicate or separated rows keep the original gather-and-snapshot behavior,
 preserving the requested row order. This handling is automatic within the
 explicit helper; it adds no public setting or eligibility requirement.
 
-The helper restores `search.estimator` after success or failure. A successful
-shared-route refit returns an ordinary `KernMD` that owns its feature basis
-and supports normal serialization. With `refit=False`, the ordinary search
+In an eligible serial search, scikit-learn runs callback setup with the public
+constructor estimator and original features. Only the fold jobs use the immutable
+feature cache. A successful shared-route refit returns an ordinary `KernMD`
+that owns its feature basis and supports normal serialization. With `refit=False`, the ordinary search
 behavior is retained.
 Private search registration is cleared after success or failure. After an
 exception, scikit-learn's partial fitted state may remain, as with an ordinary
@@ -740,6 +842,8 @@ unchanged.
 trailing underscore used for learned estimator state. Inspect `route`, `reason`
 and `completed` to distinguish a shared search, a stock fallback and a failed
 call. A `route` of `'stock'` means the serial feature cache was bypassed.
+If fitting stops before the first eligible fold job, `completed` is false
+and the search has no cache statistics.
 The helper can still prepare mapped arrays and explicit fold indices for
 process workers, as described in the [process-parallel guidance](#process-parallel-fallback).
 Shared-route counters describe cache use during that call. `root_bytes`

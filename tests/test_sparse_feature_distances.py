@@ -388,6 +388,15 @@ class SparseAutomaticPenalty(unittest.TestCase):
                               (np.arange(8)//2, np.arange(8)//2 % 2)), shape=(4, 2))
         self.assertEqual(auto_dwd_C(integer, [-1, 1, -1, 1]), 100. / 80000.)
 
+    def test_auto_C_takes_exact_even_median_on_readonly_features(self):
+        from dwd.socp_dwd import auto_dwd_C
+        X = np.array([[0.], [2.], [0.], [2.], [0.]], dtype=np.float32)
+        X.flags.writeable = False
+        y = np.array(['a', 'b', 'b', 'b', 'b'])
+        # Cross-class distances are [2, 0, 2, 0]. The middle values are 0 and 2.
+        self.assertEqual(auto_dwd_C(X, y), 100.)
+        assert_array_equal(X[:, 0], [0., 2., 0., 2., 0.])
+
     def test_auto_C_invalid_labels_and_distances(self):
         from dwd.socp_dwd import auto_dwd_C
         for y in (np.ones(8), np.arange(8), self.y.astype(complex) + 1j):

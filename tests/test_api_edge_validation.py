@@ -121,7 +121,8 @@ class PublicAPIEdgeTests(unittest.TestCase):
             model.predict([[1.]])
         self.assertTrue(model._cv_cache_matches(-self.X))
         # Reuse the prepared kernel; this must not rebuild it during fit.
-        with patch.object(model, '_compute_training_kernel', side_effect=AssertionError('cache missed')):
+        from _kernel_cache_observer import assert_no_training_kernel_calls
+        with assert_no_training_kernel_calls():
             model.fit(-self.X, self.y, alpha_init=np.array([-.5, .5]))
         np.testing.assert_allclose(model.decision_function([[1.]]), -old_scores)
 

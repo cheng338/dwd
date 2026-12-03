@@ -1,4 +1,4 @@
-from dwd._validation import ExactLabelClassifierMixin
+from dwd._validation import ExactLabelClassifierMixin, _feature_count_error
 from sklearn.utils import check_array
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.extmath import safe_sparse_dot
@@ -30,8 +30,10 @@ class LinearClassifierMixin(ExactLabelClassifierMixin):
         if issparse(X) and X.dtype.kind in "iu":
             X = prepare_integer_linear_query(X)
         X = check_array(X, accept_sparse=['csr', 'csc', 'coo'])
-        if X.shape[1] != self.coef_.shape[1]:
-            raise ValueError('Feature count differs from training data.')
+        observed = X.shape[1]
+        expected = self.coef_.shape[1]
+        if observed != expected:
+            raise _feature_count_error(self, observed, expected)
         with np.errstate(over='ignore', invalid='ignore'):
             scores = safe_sparse_dot(X, self.coef_.T, dense_output=True).flatten() + self.intercept_
         if not np.isfinite(scores).all():

@@ -135,6 +135,34 @@ def test_ordinary_strings_match_boxed_labels(scoring):
     assert actual.predict(X).tolist() == boxed.predict(X).tolist()
 
 
+@pytest.mark.parametrize("scoring", ["accuracy", "balanced_accuracy", "roc_auc"])
+def test_named_scorers_preserve_nul_labels_without_private_layout(monkeypatch, scoring):
+    from dwd import cv as cv_module
+
+    def unexpected_lookup(*args):
+        pytest.fail("Named metrics need only the public scorer callable.")
+
+    monkeypatch.setattr(cv_module, 'get_scorer', unexpected_lookup)
+    settings = dict(lambd_vals=[.1], q_vals=[1.], cv=3, scoring=scoring,
+                    stopping="fixed", max_iter=5)
+    actual = GenDWDCV(**settings).fit(X, target())
+    reference = GenDWDCV(**settings).fit(X, np.arange(len(X)) % 2)
+    assert actual.agg_cv_results_["mean_test_score"] == reference.agg_cv_results_["mean_test_score"]
+
+
+def test_opaque_configured_scorer_reports_string_label_limitation(monkeypatch):
+    from dwd import cv as cv_module
+
+    class OpaqueScorer:
+        def __call__(self, estimator, X, y):
+            pytest.fail("An opaque class-specific scorer must not be adapted silently.")
+
+    scorer = OpaqueScorer()
+    monkeypatch.setattr(cv_module, "get_scorer", lambda name: scorer)
+    with pytest.raises(ValueError, match="exact string-label scoring"):
+        run_cv(GenDWD(), X, target(), {"lambd": [.1]}, scoring=scorer, cv=3)
+
+
 @pytest.mark.parametrize("scoring", ["f1", "precision", "recall"])
 def test_binary_positive_label_is_still_validated(scoring):
     with pytest.raises(ValueError, match="pos_label=1"):

@@ -272,7 +272,7 @@ def test_real_cv_each_candidate_matches_independent_preparation_in_both_orders(
     finally:
         sys.setprofile(previous_profile)
     assert sys.getprofile() is previous_profile
-    assert observed_routes == [("guarded_norm_sum_rel_v2", "norm_first_v1")] * 8
+    assert observed_routes == [("owned_guarded_norm_sum_v1", "norm_first_v1")] * 8
     assert len(observed_fits) == len(expected_fits) == 8
     for observed, expected in zip(observed_fits, expected_fits):
         assert_array_equal(observed[0], expected[0])

@@ -263,11 +263,11 @@ def test_invalid_real_initialization_still_fails_specifically(name, option, data
 @pytest.mark.parametrize('name', ('socp', 'svm'))
 def test_real_tuning_helper_forwards_solver_options_by_keyword(name, data, monkeypatch):
     _, solver = _load(name)
-    pytest.importorskip('matplotlib', reason='Optional plotting dependency is unavailable.')
+    pyplot = pytest.importorskip('matplotlib.pyplot', reason='Optional plotting dependency is unavailable.')
     helper = importlib.import_module('dwd.sim_fun')
     # Exercise the real caller without creating a figure or displaying a graph.
     for operation in ('plot', 'xscale', 'legend', 'xlabel', 'ylim'):
-        monkeypatch.setattr(helper.plt, operation, lambda *args, **kwargs: None)
+        monkeypatch.setattr(pyplot, operation, lambda *args, **kwargs: None)
     X, y, _ = data
     options = {'solver': 'CLARABEL'}
     train, test = helper.tuning_curve(X, y, X, y, [.3], solver, solver_kws=options)

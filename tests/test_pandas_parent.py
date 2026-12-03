@@ -63,7 +63,8 @@ class _CheckParentFrame(RegressorMixin, BaseEstimator):
         return X.iloc[:, 0].to_numpy() + self.offset
 
 
-def test_split_and_final_refit_use_parent_frame_without_callbacks(tmp_path):
+@pytest.mark.parametrize("score_from_splitter", [False, True])
+def test_split_and_final_refit_use_parent_frame_without_callbacks(tmp_path, score_from_splitter):
     rows = np.arange(8)
     path = tmp_path / "private.npy"
     np.save(path, -100 - rows)
@@ -76,6 +77,12 @@ def test_split_and_final_refit_use_parent_frame_without_callbacks(tmp_path):
     cv = _EditPrivateFeatures(frame, mapped)
     search = GridSearchCV(_CheckParentFrame(os.getpid()), {"offset": [0, 4]},
                           cv=cv, n_jobs=2, refit=True, error_score="raise")
+    if score_from_splitter:
+        def score(estimator, X, y):
+            np.testing.assert_array_equal(search.cv.mapped, _signal(rows))
+            return estimator.score(X, y)
+
+        search.scoring = score
     with parallel_config(backend="loky", inner_max_num_threads=1):
         assert fit_shared_fold_search(search, frame, rows) is search
 

@@ -7,6 +7,7 @@ primal trust-region solve and is counted separately from public estimator fits.
 """
 from decimal import Decimal, localcontext, ROUND_FLOOR, ROUND_CEILING
 from fractions import Fraction
+from functools import wraps
 import hashlib
 import json
 import math
@@ -386,7 +387,7 @@ def test_untrusted_or_other_routes_keep_original_kernel_reporting(route, evidenc
 
 @pytest.mark.parametrize('hook', ['kernel_utils_pairwise', 'linear_registry',
                                  'linear_attribute', 'pairwise_arrays', 'sparse_dot'])
-def test_replaced_external_linear_builders_do_not_gain_feature_provenance(hook, monkeypatch, evidence):
+def test_external_linear_builders_report_the_operator_actually_constructed(hook, monkeypatch, evidence):
     X, y = np.eye(4), np.array([0, 0, 1, 1])
     if hook == 'kernel_utils_pairwise':
         original = kernel_utils.pairwise_kernels
@@ -414,9 +415,98 @@ def test_replaced_external_linear_builders_do_not_gain_feature_provenance(hook, 
     # Routing therefore has to establish construction, not infer it from the
     # currently represented zero predictor.
     model = _fit(evidence, _model(max_iter=0), X, y)
-    assert model.diagnostics_.get('rkhs_geometry') != 'linear_features'
+    # The registered evaluator still constructs I when only the unused public
+    # attribute changes. Every other substitution changes the actual Gram.
+    assert (model.diagnostics_.get('rkhs_geometry') == 'linear_features') == (hook == 'linear_attribute')
     assert model.final_objective_ == 1.
     evidence['external_builder_hook'] = hook
+
+
+@pytest.mark.parametrize('hook', ['dispatcher', 'registered_linear', 'registered_explicit'])
+def test_forwarding_linear_builder_reports_actual_feature_gradient(hook, monkeypatch, evidence):
+    import dwd.gen_kern_dwd as kernel_module
+    from dwd._prediction_norms import _sklearn_dispatch_helper_ok
+    X = np.random.RandomState(1).normal(size=(20, 1)) * 1000
+    y = np.repeat([0, 1], 10)
+    if hook == 'dispatcher' and not hasattr(sklearn_pairwise, '_parallel_pairwise'):
+        pytest.skip('This sklearn version uses a different private dispatcher.')
+    attr = '_parallel_pairwise' if hook == 'dispatcher' else 'linear_kernel'
+    original = target = getattr(sklearn_pairwise, attr)
+
+    if hook == 'registered_explicit':
+        @wraps(original)
+        def wrapper(X, Y=None, dense_output=True):
+            return target(X, Y, dense_output=dense_output)
+    else:
+        @wraps(original)
+        def wrapper(*args, **kwargs):
+            return target(*args, **kwargs)
+
+    monkeypatch.setattr(sklearn_pairwise, attr, wrapper)
+    if hook != 'dispatcher':
+        monkeypatch.setitem(sklearn_pairwise.kernel_metrics(), 'linear', wrapper)
+    np.testing.assert_array_equal(sklearn_pairwise.pairwise_kernels(X, metric='linear'), X @ X.T)
+    # A verified forwarder keeps the ordinary single construction on this
+    # installed dispatch path. The diagnostic still uses the returned state.
+    with monkeypatch.context() as context:
+        if hook != 'registered_explicit' and _sklearn_dispatch_helper_ok(kernel_utils.pairwise_kernels, 'linear'):
+            def extra_gram(*args):
+                pytest.fail('The known linear dispatcher reconstructed a second Gram.')
+            context.setattr(kernel_module, '_matches_linear_gram', extra_gram)
+        model = _fit(evidence, _model(lambd=1., random_state=0), X, y)
+    assert model.converged_
+    _check_report(evidence, model, X, y, rational=True)
+    query = X[::3] * .75
+    original_scores = model.decision_function(query)
+
+    # Retarget the closure without changing the decorated callable or its
+    # __wrapped__ metadata. The public training matrix now really is 2*I.
+    def scaled(*args, **kwargs):
+        return 2 * original(*args, **kwargs)
+    target = scaled
+    # The training witness never substitutes a feature prediction routine.
+    np.testing.assert_allclose(model.decision_function(query),
+                               2 * original_scores - model.intercept_[0])
+    alpha = np.array([.125, -.0625, .1875, -.125])
+    model = _fit(evidence, _model(max_iter=0), np.eye(4), y[[0, 1, 10, 11]],
+                 alpha_init=alpha)
+    assert model.diagnostics_.get('rkhs_geometry') != 'linear_features'
+    assert model.C_ == pytest.approx(8 * (alpha @ alpha))
+
+
+@pytest.mark.parametrize('hook', ['dot', 'registry'])
+def test_signature_preserving_dependency_replacement_keeps_linear_reporting(hook, monkeypatch, evidence):
+    import sklearn.utils.extmath as extmath
+    X = np.random.RandomState(1).normal(size=(20, 1)) * 1000
+    y = np.repeat([0, 1], 10)
+    if hook == 'dot':
+        original = extmath.safe_sparse_dot
+        @wraps(original)
+        def forward(a, b, *, dense_output=False):
+            return original(a, b, dense_output=dense_output)
+        monkeypatch.setattr(extmath, 'safe_sparse_dot', forward)
+        monkeypatch.setattr(sklearn_pairwise, 'safe_sparse_dot', forward)
+    else:
+        original = sklearn_pairwise.kernel_metrics
+        @wraps(original)
+        def forward():
+            return original()
+        monkeypatch.setattr(sklearn_pairwise, 'kernel_metrics', forward)
+    np.testing.assert_array_equal(sklearn_pairwise.pairwise_kernels(X, metric='linear'), X @ X.T)
+    model = _fit(evidence, _model(lambd=1., random_state=0), X, y)
+    assert model.converged_
+    _check_report(evidence, model, X, y, rational=True)
+
+
+def test_linear_gram_witness_preserves_whole_matrix_rounding():
+    from dwd.gen_kern_dwd import _matches_linear_gram
+    # A row-blocked self-product can round differently under optimized BLAS.
+    # The independent witness must reproduce sklearn's full dense self-product.
+    X = np.random.default_rng(41).normal(size=(1100, 49))
+    K = sklearn_pairwise.linear_kernel(X)
+    assert _matches_linear_gram(X, K)
+    K[-1, -1] = np.nextafter(K[-1, -1], np.inf)
+    assert not _matches_linear_gram(X, K)
 
 
 def test_preimport_linear_wrapper_is_outside_standard_construction(evidence):
@@ -460,40 +550,89 @@ print(json.dumps(dict(package=str(Path(dwd.__file__).resolve()),
     evidence['public_fit_calls'][-1]['outcome'] = 'isolated_child_returned'
 
 
-def test_missing_private_builder_helper_declines_without_breaking_import(evidence):
+@pytest.mark.parametrize('change', ['forward_linear', 'forward_dispatch', 'renamed_dispatch',
+                                    'serial_dispatch'])
+def test_dependency_drift_before_import_keeps_public_linear_fit(change, evidence):
     source = r'''
+from functools import wraps
+from inspect import unwrap
 import json
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
+import numpy as np
 import sklearn.metrics.pairwise as pairwise
 assert 'dwd' not in sys.modules
-original = getattr(pairwise, '_parallel_pairwise', None)
-if original is not None:
+change = sys.argv[2]
+attr = 'linear_kernel' if change == 'forward_linear' else '_parallel_pairwise'
+original = target = getattr(pairwise, attr, None)
+if change.startswith('forward') and original is not None:
+    @wraps(original)
+    def forwarding(*args, **kwargs):
+        return target(*args, **kwargs)
+    setattr(pairwise, attr, forwarding)
+    if change == 'forward_linear':
+        pairwise.kernel_metrics()['linear'] = forwarding
+elif change == 'renamed_dispatch' and original is not None:
+    # Simulate a sklearn release that renamed its internal dispatcher.
+    body = unwrap(pairwise.pairwise_kernels)
+    body.__code__ = body.__code__.replace(co_names=tuple(
+        '_renamed_dispatch' if name == '_parallel_pairwise' else name
+        for name in body.__code__.co_names))
+    pairwise._renamed_dispatch = original
     delattr(pairwise, '_parallel_pairwise')
+elif change == 'serial_dispatch' and original is not None:
+    # Simulate an upstream fast path. The original helper remains the final
+    # call in the function but serial fits use a different live binding.
+    def pairwise_kernels(X, Y=None, metric="linear", *, filter_params=False, n_jobs=None, **kwds):
+        func = PAIRWISE_KERNEL_FUNCTIONS[metric]
+        if n_jobs in (None, 1):
+            return _serial_pairwise(X, Y, func, n_jobs, **kwds)
+        return _parallel_pairwise(X, Y, func, n_jobs, **kwds)
+    body = unwrap(pairwise.pairwise_kernels)
+    body.__code__ = pairwise_kernels.__code__.replace(co_filename=body.__code__.co_filename)
+    pairwise._serial_pairwise = original
 import dwd
-import dwd.gen_kern_dwd as kernel_module
-assert not kernel_module._LINEAR_KERNEL_SOURCES_OK
-assert not kernel_module._linear_kernel_sources_unchanged()
+from dwd.gen_kern_dwd import KernGDWD
+X = np.random.RandomState(1).normal(size=(20, 1)) * 1000
+y = np.repeat([0, 1], 10)
+np.testing.assert_array_equal(pairwise.pairwise_kernels(X, metric='linear'), X @ X.T)
+model = KernGDWD(kernel='linear', backend='lbfgs', lambd=1., q=1., max_iter=500,
+                 stopping='optimality', tol=1e-6, initialization='zero', random_state=0)
+model.fit(X, y)
+assert model.diagnostics_.get('rkhs_geometry') == 'linear_features'
+assert model.converged_ and model.rkhs_gradient_norm_ <= model.tol
+fit_calls = 1
 if original is not None:
-    pairwise._parallel_pairwise = original
-# Restoring a link after import cannot retroactively qualify the snapshot.
-assert not kernel_module._linear_kernel_sources_unchanged()
+    def scaled(*args, **kwargs):
+        return 2 * original(*args, **kwargs)
+    if change == 'serial_dispatch':
+        pairwise._serial_pairwise = scaled
+    elif change == 'renamed_dispatch':
+        pairwise._renamed_dispatch = scaled
+        # A surviving alias must not attest to a different live path.
+        pairwise._parallel_pairwise = original
+    else:
+        target = scaled
+    model.set_params(max_iter=0)
+    alpha = np.array([.125, -.0625, .1875, -.125])
+    model.fit(np.eye(4), [0, 0, 1, 1], alpha_init=alpha)
+    assert model.diagnostics_.get('rkhs_geometry') != 'linear_features'
+    np.testing.assert_allclose(model.C_, 8 * (alpha @ alpha), rtol=2e-14)
+    fit_calls += 1
 print(json.dumps(dict(package=str(Path(dwd.__file__).resolve()),
-                     imported=True, provenance_qualified=False, fit_calls=0)))
+                     change=change, fit_calls=fit_calls)))
 '''
     import dwd
     package_root = str(Path(dwd.__file__).resolve().parents[1])
-    result = subprocess.run([sys.executable, '-B', '-c', source, package_root],
+    result = subprocess.run([sys.executable, '-B', '-c', source, package_root, change],
                             text=True, capture_output=True, timeout=60, check=False)
-    evidence['missing_private_helper_child'] = dict(returncode=result.returncode,
-        stdout=result.stdout, stderr=result.stderr)
+    evidence['drift_child'] = dict(returncode=result.returncode,
+                                   stdout=result.stdout, stderr=result.stderr)
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
-    import dwd
     assert observed['package'] == str(Path(dwd.__file__).resolve())
-    assert observed['imported'] and not observed['provenance_qualified']
-    assert observed['fit_calls'] == 0
+    assert observed['change'] == change and observed['fit_calls'] >= 1
 
 
 def test_objective_stopping_keeps_its_original_meaning(evidence):

@@ -30,7 +30,7 @@ def _definition(module, name, function):
             and function.__qualname__ == name
             and function.__code__.co_name == name
             and function.__code__.co_qualname == name
-            and function.__code__.co_filename == module.__file__
+            and function.__code__.co_filename == module.__dict__.get('__file__')
             and not hasattr(function, '__wrapped__'))
 
 
@@ -184,7 +184,7 @@ def _numpy_body_token(function):
     if type(function) is types.FunctionType:
         return _function_token(function)
     if type(function) is _NUMPY_DISPATCHER:
-        return _function_token(function.__wrapped__)
+        return _function_token(getattr(function, '__wrapped__', None))
     return None
 
 
@@ -204,7 +204,7 @@ def _numpy_entry(name, original, body):
     if body is None:
         return type(function) is np.ufunc or type(function) is types.BuiltinFunctionType
     current = (function if type(function) is types.FunctionType
-               else function.__wrapped__)
+               else getattr(function, '__wrapped__', None))
     return _matches_function(current, body)
 
 

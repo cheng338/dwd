@@ -1,5 +1,4 @@
 import numpy as np
-import matplotlib.pyplot as plt
 
 
 def tuning_curve(X_train, y_train, X_test, y_test,
@@ -12,6 +11,7 @@ def tuning_curve(X_train, y_train, X_test, y_test,
     as its first two outputs. This plotting helper does not fit an estimator
     or infer arbitrary class labels.
     """
+    import matplotlib.pyplot as plt
 
     n_tune_values = len(tuning_params)
 
@@ -152,6 +152,8 @@ def cv_tuning(gscv, param_name, kind='test', log=True, std=True, color='red'):
     plot when another score range is required. Scores are not converted to
     classification errors.
     """
+    import matplotlib.pyplot as plt
+
     param_vals = [p[param_name] for p in gscv.cv_results_['params']]
 
     if kind not in ('train', 'test'):

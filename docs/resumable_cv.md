@@ -137,8 +137,19 @@ and numerical runtime. A changed search requires a new run directory. Existing
 checkpoints are not silently treated as a new run. You may change `jobs` and
 `refit_best` when resuming with the same source and runtime. The selected
 model is fitted afresh with one estimator worker and one native thread.
-Changing `cv_native_threads` requires a new run directory, including when all
-folds are saved.
+Fold workers inherit the caller's scikit-learn configuration, including the
+output container selected for fold-local scaling. Changing that configuration
+or `cv_native_threads` requires a new run directory, including when all folds
+are saved. The display preferences `display` and `print_changed_only` can
+change between invocations.
+Fold workers also inherit the caller's NumPy floating-point error modes.
+Resume requires matching modes. This example supports active `call` and
+`log` modes only when no user handler is installed, since a saved evaluation
+cannot reproduce the effects of calling an external handler.
+Checkpoint identity also records Python warning filters that can turn a warning
+into an exception, including earlier filters that take precedence. Configure
+matching filters in each worker process when using that policy. A change to the
+effective warning-to-error rules requires a new run directory.
 A corrupt or incompatible receipt stops the run
 before new CV fitting; it is not silently dropped. Source and runtime files
 must remain unchanged while the process is running.
@@ -201,11 +212,25 @@ receipts are preserved and are not migrated to the new source identity.
 `--cv-native-threads N` optionally changes the numerical-library thread limit
 inside each fold worker; the default remains one. Candidates within each fold
 still run sequentially so they can reuse the existing matrix preparation.
+Each fold also uses one joblib worker for a named kernel by default, including
+when a resumed run has only one unfinished fold. Under ordinary NumPy error
+modes, an explicit kernel `n_jobs` uses the width resolved on the caller
+when joblib's registered threading backend is the stock implementation.
+If it has been replaced, the folds compute their kernels inline.
+Checkpoint identity includes those effective widths. Under a nondefault NumPy
+error mode, the fold computes its kernel on the fold thread so the requested
+mode governs the arithmetic. These limits apply during CV. The returned
+estimator keeps the original kernel options.
 For example, `--jobs 4 --cv-native-threads 4` allows four simultaneous folds
 with four native threads each. Five folds cannot occupy more than five fold
 workers. Fewer unfinished folds also reduce the active worker count on resume.
 Choose the product of workers and native threads to fit the CPU budget;
 additional threads do not guarantee a faster solver.
+If you explicitly enable multiple kernel jobs, budget for their effective
+width inside every active fold as well. For example, four fold workers with
+two kernel jobs each can run eight kernel tasks concurrently. A negative
+kernel job count can use the caller's available CPUs in each fold. The
+reported nominal allocation counts fold workers and native threads.
 These are numerical-library limits and nominal allocations, not a limit on all
 operating-system threads. In the Python interface, `jobs=-1` divides the detected
 logical CPU count by `cv_native_threads`, rounding down but allowing at least one

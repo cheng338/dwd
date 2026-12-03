@@ -92,7 +92,8 @@ The residual arithmetic is adapted from CPython 3.12.0, and the finite `fsum`
 reduction from CPython 3.12.12. The complete Python license stack is retained in
 `dwd/CPYTHON-LICENSE.txt` and identified as `Python-2.0.1` in SPDX; `PSF-2.0`
 alone names only its PSF component. Original DWD attribution and its MIT license
-remain intact. The aggregate distribution metadata is `MIT AND Python-2.0.1`.
+remain intact. The aggregate distribution metadata includes `BSD-3-Clause`
+for the separate scikit-learn kernel dispatch reference.
 Both license files accompany native wheels, portable wheels and source
 distributions. Portable wheels still contain the adapted C sources even though
 they omit the compiled extensions.
@@ -285,9 +286,12 @@ tiles already requiring accurate kernel scoring. It uses the previous
 every low product, into the finite `fsum` reduction. It does not replace this
 calculation with an ordinary dot product, change a numerical bound or alter the
 model. The residual evaluator above remains separate and unchanged.
-For normal binary64 values whose scaled result remains normal, exponent-field
-changes perform the exact normalization/scaling; zero, subnormal and exceptional
-cases retain the library `frexp`/`ldexp` path and its rounding points.
+For normal binary64 values whose scaled result stays normal, exponent-field
+changes perform exact normalization and scaling. At widths of 2,731 through
+4,096, the scorer can also use exact power-of-two multiplication when the
+coefficient splits and feature exponents permit it. This path preserves signed
+zero inputs and scales zero product terms. The scalar path uses library
+`frexp` and `ldexp` for zeros, subnormals and exceptional cases.
 
 Current dense-score routing distinguishes ordinary use from private reporting:
 
@@ -308,8 +312,44 @@ above has different admission rules and does not use this table.
 
 The dense scorer handles C/F-contiguous float64 matrices through bounded
 contiguous tiles, with at most eight rows and O(row_width) scratch, where
-row_width is the number of matrix columns. It releases the GIL without
-starting additional threads. Single-row tails, unsupported layouts/dtypes,
+row_width is the number of matrix columns. The C entry releases the GIL.
+For reporting above 4,096 columns, a C-contiguous binary64 matrix can use a
+separate tile schedule when the NumPy batch fits only one row. Small selections
+run on the calling thread. Larger selections can use up to 16 workers, subject
+to the active BLAS thread limit, available CPUs, tile count and scratch budget.
+Each tile keeps the expanded product order. The affine scorer sums the intercept
+last and applies the existing sign and exact-recovery checks in row order.
+If a wide tile refuses, the caller retries the original rows in order before
+publishing any of the staged results. With tracing or profiling active, the
+wide schedule also yields to the original calculation.
+
+At widths from 2,731 through 4,096, the 1 MiB batch allowance fits two rows.
+Reporting can parallelize their sums for a C-contiguous matrix when the number
+of selected rows is between 256 and the column count, inclusive. The calling
+thread publishes each completed pair in selection order and scores an odd
+final row itself. If a speculative tile declines, the original pair calculation
+runs from the beginning.
+
+After normal array, index and arithmetic validation, the scorer queries the active BLAS limits
+through a recognized `threadpoolctl.threadpool_info` implementation. Registered
+library controllers can observe this call. A confirmed one-worker budget runs
+the eligible tiles in sequence on the calling thread. If the limit is unavailable
+or discovery fails, the scorer uses the original serial pair calculation.
+The query provides a budget for this call. The scorer checks storage, index
+bounds and arithmetic state again before starting a tile. A controller that
+installs a new validation hook affects the next call to that hook. Changes to
+copying or profiling can send the current call through the serial pair schedule.
+Interrupts, `concurrent.futures.CancelledError`, and exception groups propagate
+to the caller before any tile starts.
+
+A caller that already owns the worker budget and has established a one-thread
+native limit can import `serial_reporting` from `dwd.reporting` and use
+`with serial_reporting():` in that worker.
+Within the paired reporting band described above, this skips the BLAS query
+and runs eligible tiles on the caller. Leaving the context restores the prior
+reporting policy, including when a fit raises.
+
+In the ordinary tile schedule, single-row tails, unsupported layouts/dtypes,
 custom arithmetic hooks, active NumPy `call`/`log` handlers and missing or older
 extensions keep the original Python path. A native refusal or scratch failure
 releases its temporary storage before retrying the original evaluation and
@@ -452,6 +492,15 @@ Builds retain strict floating-point flags. MSVC uses `/fp:strict`; GCC/Clang
 builds disable implicit contraction, reassociation and fast-math. For the
 audited Windows release build, `DWD_BUILD_ZIG` can name a local Zig executable.
 That explicit override remains strict and never downloads a compiler.
+
+When building a Linux wheel for distribution, check the runtime search paths
+in the finished wheel. A Conda compiler configuration can add the build
+environment's library directory to every extension. Build in a clean source
+directory with that runtime path removed from the link command. Keep the
+library search flags needed at link time. After extracting the wheel, inspect
+each extension with `readelf -dW` and check its `RPATH`, `RUNPATH` and `NEEDED`
+entries for build-machine paths. Test the resulting wheel from an isolated
+installation.
 
 The mode setting applies only when a source build actually runs. Installing a
 published or cached wheel does not invoke it, and a previously cached portable

@@ -48,6 +48,14 @@ class RemainingAuditTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             KernMD(naive_bayes=True).fit(self.X, self.y)
 
+    def test_mean_difference_float32_gram_keeps_intercept_precision(self):
+        K = np.diag(np.array([1, 2, 4, 8, 16], dtype=np.float32))
+        alpha, intercept = kern_md(K, ['a', 'a', 'b', 'b', 'b'])
+        np.testing.assert_array_equal(alpha, [-.5, -.5, 1. / 3, 1. / 3, 1. / 3])
+        self.assertEqual(alpha.dtype, np.float64)
+        self.assertEqual(intercept.dtype, np.float64)
+        self.assertEqual(intercept, -.5 * ((1. / 9) * 28 - (1. / 4) * 3))
+
     def test_kernel_query_orientation_and_callable(self):
         query = self.X[:3] + .12
         fitted = KernMD(kernel='rbf', kernel_kws={'gamma': .3}).fit(self.X, self.y)

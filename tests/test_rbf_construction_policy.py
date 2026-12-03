@@ -50,7 +50,7 @@ class RBFConstructionTests(unittest.TestCase):
         model._Xfit = self.X
         actual = model._compute_training_kernel(self.X)
         expected = norm_sum_rbf(self.X, self.X, gamma=.5, self_kernel=True)
-        self.assertEqual(model.kernel_computation_, 'guarded_norm_sum_rel_v2')
+        self.assertEqual(model.kernel_computation_, 'owned_guarded_norm_sum_v1')
         self.assertEqual(model.kernel_symmetry_correction_, 0.)
         assert_array_equal(actual, expected)
 

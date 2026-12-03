@@ -64,6 +64,11 @@ def _fsum(terms):
     return value
 
 
+# Capture at definition time so a later scorer import cannot bless a replacement.
+_WIDE_PRODUCT_HOOKS = (('_products', _products, _products.__code__),
+                       ('_fsum', _fsum, _fsum.__code__))
+
+
 def compensated_residual(K, shift, rhs, x, s, target_sum):
     """Return residual, constraint, scores, and outward roundoff allowances.
 

@@ -61,7 +61,7 @@ def test_underflow_from_repaired_distance_honors_caller_policy(kind, under):
             result = None
         else:
             estimator, result = construct(X)
-            assert estimator.kernel_computation_ == "guarded_norm_sum_rel_v2"
+            assert estimator.kernel_computation_ == "owned_guarded_norm_sum_v1"
         assert np.geterr() == policy and np.geterrcall() is sink
     if result is not None:
         np.testing.assert_array_equal(result, np.eye(2))

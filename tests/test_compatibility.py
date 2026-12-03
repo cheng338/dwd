@@ -23,7 +23,7 @@ else:
 
 class CompatibilityTests(unittest.TestCase):
     def test_compatibility_version(self):
-        self.assertEqual(dwd.__version__, "2.0.2")
+        self.assertEqual(dwd.__version__, "2.0.3.dev3")
 
     def test_vectorized_gradient_preserves_fractional_values(self):
         margins = np.array([0, 2], dtype=np.int64)

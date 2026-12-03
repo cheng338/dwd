@@ -99,14 +99,23 @@ class DenseHelperEligibilityTests(unittest.TestCase):
                         mutations.clear()
                         if not reuse:
                             stack.enter_context(patch.object(norms, 'prepare_norm_kernel', return_value=None))
-                        scores = model.decision_function(query)
+                        refuses = (case['id'] in ('public-euclidean_distances', 'public-check_pairwise_arrays')
+                                   or (case['mode'].startswith('guarded_sklearn')
+                                       and case['target'] == ('pairwise', 'safe_sparse_dot')))
+                        if refuses:
+                            # These public substitutions can change the fitted Gaussian's values.
+                            with self.assertRaisesRegex(ValueError, 'matrix-level callable'):
+                                model.decision_function(query)
+                            scores = np.empty(0)
+                        else:
+                            scores = model.decision_function(query)
                         outcomes.append((scores, model._Xfit.copy(), calls.copy(), mutations.copy()))
                     assert_array_equal(query, self.Q)
                 for position in (0, 1):
                     assert_array_equal(outcomes[0][position], outcomes[1][position])
                 self.assertEqual(outcomes[0][2:], outcomes[1][2:])
                 if case['mutation']:
-                    self.assertEqual(len(outcomes[0][3]), 5)
+                    self.assertEqual(len(outcomes[0][3]), 0 if refuses else 5)
 
     def test_preimport_matching_dot_alias_wrappers_still_decline(self):
         original = extmath.safe_sparse_dot

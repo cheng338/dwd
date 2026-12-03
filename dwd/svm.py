@@ -8,7 +8,7 @@ from dwd.linear_model import LinearClassifierMixin
 from dwd._fit_state import fit_with_cleanup
 from dwd._conic_persistence import PersistentProblem
 from dwd.utils import pm1
-from dwd._validation import _sorted_class_labels, check_real_X_y
+from dwd._validation import _binary_class_error, _sorted_class_labels, check_real_X_y
 from dwd._sparse_features import promote_sparse_features
 
 
@@ -52,8 +52,10 @@ def solve_svm(X, y, C, *, solver_kws=None):
         raise ValueError('C must be finite and strictly positive.')
     X = promote_sparse_features(X, force_float64=True)
     X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
-    if _sorted_class_labels(y).size != 2:
-        raise ValueError('SVM requires exactly two classes.')
+    classes = _sorted_class_labels(y)
+    class_count = classes.size
+    if class_count != 2:
+        raise _binary_class_error('SVM', classes, class_count)
     y = pm1(y)
 
     n_samples, n_features = X.shape

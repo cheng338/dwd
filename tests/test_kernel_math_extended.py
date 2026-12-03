@@ -1,8 +1,8 @@
 """Independent small-matrix checks of the corrected kernel DWD MM solver.
 
 Every matrix has <= 24 rows; no external datasets are required.
-The references solve an augmented system, use its pseudoinverse, or differentiate
-the scalar objective; they do not duplicate the implementation's Schur formula.
+The references use an augmented system, its pseudoinverse, objective derivatives,
+or a closed-form Gaussian decision function.
 """
 import unittest
 
@@ -10,7 +10,7 @@ import numpy as np
 from numpy.testing import assert_allclose
 
 from dwd.gen_dwd import V_, V_grad_
-from dwd.gen_kern_dwd import get_K_eig, solve_gen_kern_dwd
+from dwd.gen_kern_dwd import KernGDWD, get_K_eig, solve_gen_kern_dwd
 
 
 def objective(K, y, q, penalty, alpha, offset):
@@ -122,6 +122,30 @@ class KernelMathExtendedTests(unittest.TestCase):
                     max_iter=35, obj_tol=0, acceleration=None)
                 self.assertTrue(np.isfinite(out[2]).all())
                 self.assertLessEqual(float(np.max(np.diff(out[2]))), 2e-12)
+
+    def test_imbalanced_gaussian_optimum_predicts_majority_with_varying_scores(self):
+        train = np.array([[-1.0], [-1.0], [1.0]])
+        query = np.array([-5.0, -1.0, -0.1, 0.0, 0.9, 1.0, 6.0])
+        gamma = 0.5
+        k_majority = np.exp(-gamma * (query + 1.0)**2)
+        k_minority = np.exp(-gamma * (query - 1.0)**2)
+        # For a positive majority the minority loss weight is one, so each
+        # duplicate has weight 1/2 and margin 1/sqrt(2). The two sites enter
+        # the decision function with coefficients +1/6 and -1/6.
+        similarity = np.exp(-4.0 * gamma)
+        intercept = 1.0 / np.sqrt(2.0) - (1.0 - similarity) / 6.0
+        expected = intercept + (k_majority - k_minority) / 6.0
+        for majority in (-1, 1):
+            with self.subTest(majority=majority):
+                model = KernGDWD(
+                    kernel="rbf", kernel_kws={"gamma": gamma},
+                    stopping="optimality", tol=1e-9, max_iter=3000,
+                ).fit(train, np.array([majority, majority, -majority]))
+                self.assertTrue(model.converged_)
+                scores = model.decision_function(query[:, None])
+                assert_allclose(scores.ravel(), majority * expected, rtol=0, atol=1e-7)
+                np.testing.assert_array_equal(
+                    model.predict(query[:, None]), np.full(query.size, majority))
 
     def test_tiny_penalty_singular_kernel_is_rejected_instead_of_wrong_norm(self):
         rng = np.random.RandomState(32)

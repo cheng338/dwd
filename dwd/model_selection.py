@@ -5,32 +5,34 @@ eligible serial KernMD candidates. KernMD.fit and sklearn search algorithms
 remain unchanged.
 """
 
-from collections import deque, namedtuple
+import builtins
+from collections import OrderedDict, deque, namedtuple
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from copyreg import __newobj_ex__, dispatch_table as registered_reducers
+from dis import Bytecode, get_instructions, hasname
 from functools import lru_cache, partial
-from inspect import CO_VARARGS, CO_VARKEYWORDS, getattr_static, isdatadescriptor
+from hashlib import sha256
+from inspect import CO_VARARGS, CO_VARKEYWORDS, currentframe, getattr_static, isdatadescriptor
 from io import BytesIO
 from itertools import zip_longest
+from marshal import dumps as marshal_dumps
 from mmap import mmap
 from numbers import Integral
-from os import urandom
+from os import environ, urandom
 from pickle import HIGHEST_PROTOCOL, Pickler, PicklingError, Unpickler, UnpicklingError, dumps, loads
 from sys import implementation, modules, version_info
 from threading import Lock
-from types import CodeType, FunctionType, MethodType
+from types import (CellType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType,
+                   ModuleType, SimpleNamespace)
 from weakref import WeakValueDictionary, ref
 
 import joblib
 import numpy as np
 from joblib import Parallel
-from joblib._parallel_backends import LokyBackend, MultiprocessingBackend
-from joblib.parallel import BatchedCalls, get_active_backend
-from sklearn import get_config
-from sklearn.base import _fit_context
-from sklearn.model_selection import GridSearchCV, ParameterGrid, _search, check_cv
-from sklearn.metrics import check_scoring
+from sklearn import get_config, model_selection
+from sklearn.model_selection import GridSearchCV, ParameterGrid
 
 from ._fit_state import fit_with_cleanup
 from ._sparse_search import _check_sparse_search_target, _exact_fold_sparse_values
@@ -40,11 +42,166 @@ from .kern_md import KernMD, kern_md
 
 __all__ = ['fit_shared_fold_search']
 _MISSING = object()
+_UNVERIFIED_EXECUTOR = object()
+_CONTEXTMANAGER_CODE = contextmanager(lambda: None).__code__
 # Only a recognized native temporary reconstruction uses the copy-on-write optimization.
 _JOBLIB_TEMP_LOADER = getattr(getattr(joblib, 'numpy_pickle', None), 'load_temporary_memmap', None)
 _JOBLIB_MAP_OPENER = getattr(getattr(joblib, '_memmapping_reducer', None), '_strided_from_memmap', None)
-_ITERABLE_CV = type(check_cv(()))
-_FIT_WRAPPER_CODE = _fit_context(prefer_skip_nested_validation=False)(lambda: None).__code__
+# These classes qualify a specific joblib worker protocol. Serial search
+# and ordinary GridSearchCV inputs also work with an unfamiliar joblib.
+_joblib_parallel = modules.get('joblib.parallel')
+
+
+def _joblib_backend_type(name):
+    cls = getattr(_joblib_parallel, name, None)
+    return cls if isinstance(cls, type) else ()
+
+
+LokyBackend = _joblib_backend_type('LokyBackend')
+MultiprocessingBackend = _joblib_backend_type('MultiprocessingBackend')
+BatchedCalls = getattr(_joblib_parallel, 'BatchedCalls', None)
+
+
+# joblib 1.6.0 Parallel.dispatch_one_batch on CPython 3.11 through 3.15.
+# Each pair covers the released class method and the same definition compiled
+# at module scope. Regenerate with sha256(marshal_dumps(_fold_code_data(code), 2)).
+_BATCH_SENDERS = frozenset((
+    'ba42d97a5ea0e4e16d0b25b0f8f91a03e88970db8274b11fbad45cc84d818e19',
+    '68306787445712e88a58398c6eb30e4c9cad945935d2d0659f40eaec44bc1e9c',
+    'd68b89c05a6e8ebef87732eac78356a3fc59e7e36dac2cab867638c2ee4e693d',
+    'd7a6379a8222c3144bb48c8c9d15a0e6e8eb33c4d4c929610dccf59700f350ad',
+    '153380b2605a223737480a097f4c8b29b394e147ed28995ae3db87237ae24514',
+    '4e2622ee932025ffac4e90fa1b8b2115325298f0c70b730d52d51983256310ba',
+    'e67354a9f3de9f46a33d0b6d86648ecd9db4e2f8d6e6087e7b642f474eb9b85a',
+    'f23c902abd21f85ff0466c248a22dbfe5d5e0a4f72fb438c705cc9018c47e978',
+    '071efd9d2228bc174b4c357e1b67048fe02b8191f193f46cfe43417fe7c1057a',
+    'cf55cae085d4ca4a65972f981ef11f434b86f89052b24df955a526267f938db3',
+))
+_LAST_BATCH_SENDER = None
+
+
+def _calls_declared_batch(code):
+    # Admit simple positional/keyword additions to the released call. A
+    # retained reference to the previous method is not a batch submission.
+    ops = tuple(get_instructions(code))
+    uses = [i for i, op in enumerate(ops) if op.argval == '_dispatch']
+    if len(uses) != 1:
+        return False
+    i, = uses
+    if (i == 0 or ops[i - 1].opname not in ('LOAD_FAST', 'LOAD_FAST_BORROW')
+            or ops[i - 1].arg != 0 or not (ops[i].opname == 'LOAD_METHOD'
+                                            or ops[i].opname == 'LOAD_ATTR' and ops[i].arg & 1)):
+        return False
+    i += 1
+    has_batch = False
+    while i < len(ops) and ops[i].opname in ('LOAD_FAST', 'LOAD_FAST_BORROW', 'LOAD_CONST', 'LOAD_COMMON_CONSTANT',
+                                            'LOAD_SMALL_INT', 'KW_NAMES', 'PRECALL'):
+        has_batch |= ops[i].opname in ('LOAD_FAST', 'LOAD_FAST_BORROW') and ops[i].argval == 'tasks'
+        i += 1
+    return has_batch and i + 1 < len(ops) and ops[i].opname in ('CALL', 'CALL_KW') and ops[i + 1].opname == 'POP_TOP'
+
+
+def _batch_method(sender):
+    global _LAST_BATCH_SENDER
+    code = sender.__code__
+    if (not code.co_names or type(_joblib_parallel) is not ModuleType
+            or sender.__globals__ is not vars(_joblib_parallel) or sender.__closure__ is not None
+            or sender.__builtins__ is not vars(builtins)):
+        return None
+    cached = _LAST_BATCH_SENDER
+    if cached is not None and cached[0] is code:
+        return cached[1]
+    try:
+        name = code.co_names[-1]
+        if name == '_dispatch':
+            known = _calls_declared_batch(code)
+        else:
+            # The final name in this exact driver is the actual recipient.
+            # Qualify its whole body allowing only that lookup to be renamed.
+            original = code.replace(co_names=(*code.co_names[:-1], '_dispatch'))
+            known = sha256(marshal_dumps(_fold_code_data(original), 2)).hexdigest() in _BATCH_SENDERS
+    except (ValueError, RuntimeError, PermissionError):
+        known = False
+    name = code.co_names[-1] if known else None
+    _LAST_BATCH_SENDER = code, name
+    return name
+
+
+def _joblib_dispatch_protocol(executor_type):
+    """Identify the submission method, its batch parameter and optional arguments."""
+    if not isinstance(executor_type, type) or not issubclass(executor_type, Parallel):
+        return None
+    dispatch_one_batch = getattr_static(executor_type, 'dispatch_one_batch', None)
+    if type(dispatch_one_batch) is not FunctionType:
+        return None
+    name = _batch_method(dispatch_one_batch)
+    dispatch = getattr_static(executor_type, name, None) if name is not None else None
+    if type(dispatch) is not FunctionType:
+        return None
+    code = dispatch.__code__
+    if code.co_argcount < 2 or code.co_flags & (CO_VARARGS | CO_VARKEYWORDS):
+        return None
+    if code.co_argcount - len(dispatch.__defaults__ or ()) > 2:
+        return None
+    options = code.co_varnames[2:code.co_argcount + code.co_kwonlyargcount]
+    keywords = options[code.co_argcount - 2:]
+    defaults = dispatch.__kwdefaults__
+    if keywords and (type(defaults) is not dict or any(name not in defaults for name in keywords)):
+        return None
+    return name, code.co_varnames[1], options
+
+
+def _entered_shared_executor(parallel):
+    # Both stock backends run the whole managed call in this address space,
+    # including a threading executor with more than one effective worker.
+    sklearn_parallel = modules.get('sklearn.utils.parallel')
+    if type(parallel) is not Parallel and not (
+            type(sklearn_parallel) is ModuleType and type(parallel) is vars(sklearn_parallel).get('Parallel')
+            and type(parallel).__module__ == sklearn_parallel.__name__ and isinstance(parallel, Parallel)):
+        return False
+    backend = getattr_static(parallel, '_backend', None)
+    return (getattr_static(parallel, '_managed_backend', None) is True
+            and type(backend) in (_joblib_backend_type('SequentialBackend'), _joblib_backend_type('ThreadingBackend'))
+            and getattr_static(backend, 'supports_sharedmem', None) is True)
+
+
+def _joblib_fold_protocol_available(backend):
+    """Check the selected worker transport, both before fit and after executor setup."""
+    if _joblib_dispatch_protocol(Parallel) is None:
+        return False
+    if backend is _MISSING:
+        get_backend = getattr(_joblib_parallel, 'get_active_backend', None)
+        owner = modules.get(GridSearchCV.__module__)
+        executor = getattr(owner, 'Parallel', None)
+        if not callable(get_backend) or (isinstance(executor, type) and _joblib_dispatch_protocol(executor) is None):
+            return False
+        backend = get_backend()[0]
+    # External backends can delegate to either transport.
+    loky_only = isinstance(backend, LokyBackend)
+    multiprocessing_only = isinstance(backend, MultiprocessingBackend)
+    reduction = modules.get('joblib.externals.loky.backend.reduction')
+    if not multiprocessing_only and not (
+            isinstance(LokyBackend, type) and getattr(_joblib_parallel, 'LokyBackend', None) is LokyBackend
+            and callable(getattr_static(LokyBackend, 'submit', None))
+            and isinstance(getattr(modules.get('joblib.executor'), 'MemmappingExecutor', None), type)
+            and isinstance(getattr(modules.get('joblib.externals.loky.process_executor'),
+                                   '_SafeQueue', None), type)
+            and isinstance(getattr(reduction, '_dispatch_table', None), Mapping)
+            and callable(getattr(reduction, 'get_loky_pickler', None))
+            and callable(getattr(reduction, 'get_loky_pickler_name', None))):
+        return False
+    if not loky_only and not (
+            isinstance(MultiprocessingBackend, type)
+            and getattr(_joblib_parallel, 'MultiprocessingBackend', None) is MultiprocessingBackend
+            and callable(getattr_static(MultiprocessingBackend, 'submit', None))
+            and isinstance(getattr(modules.get('joblib._utils'), '_TracebackCapturingWrapper', None), type)
+            and all(isinstance(getattr(modules.get('joblib.pool'), name, None), type)
+                    for name in ('CustomizablePicklingQueue', 'MemmappingPool', 'CustomizablePickler'))):
+        return False
+    return (isinstance(getattr(modules.get('joblib._memmapping_reducer'), 'ArrayMemmapForwardReducer', None), type)
+            and modules.get('joblib.parallel') is _joblib_parallel
+            and isinstance(BatchedCalls, type)
+            and getattr(_joblib_parallel, 'BatchedCalls', None) is BatchedCalls)
 
 
 def _kernel_supported(kernel, kwargs):
@@ -64,19 +221,304 @@ def _kernel_supported(kernel, kwargs):
         return False
 
 
-def _eligibility(search, X, y, fit_params):
-    if type(search) is not GridSearchCV or type(search.estimator) is not KernMD:
+@lru_cache(maxsize=1)
+def _callback_references():
+    # Qualify the native context constructor and the events a candidate job
+    # can dispatch. These nonexecuted reference bodies are adapted from scikit-learn
+    # (BSD-3-Clause, LICENSE.txt) and compiled on the running interpreter.
+    source = """
+import uuid
+import warnings
+from datetime import datetime, timezone
+from sklearn.callback import CallbackContext
+
+class Readers:
+    def site(self):
+        lambda: self
+        return self.initialize(max_subtasks=1 + (self.refit is not False)).call_on_fit_task_begin()
+
+    def initialize(self, task_name, task_id, max_subtasks, sequential_subtasks):
+        'Reference.'
+        self._callback_fit_ctx = CallbackContext._from_estimator(
+            estimator=self,
+            task_name=task_name,
+            task_id=task_id,
+            max_subtasks=max_subtasks,
+            sequential_subtasks=sequential_subtasks,
+        )
+        self._skl_callbacks_to_teardown = []
+        for callback in getattr(self, '_skl_callbacks', []):
+            if not (
+                isinstance(callback, AutoPropagatedCallback)
+                and hasattr(self, '_parent_callback_ctx')
+            ):
+                self._skl_callbacks_to_teardown.append(callback)
+                callback.setup(estimator=self, context=self._callback_fit_ctx)
+        return self._callback_fit_ctx
+
+    def create(cls, estimator, task_name, task_id, max_subtasks, sequential_subtasks):
+        'Reference.'
+        new_ctx = cls.__new__(cls)
+        new_ctx._callbacks = getattr(estimator, '_skl_callbacks', [])
+        new_ctx.estimator_name = estimator.__class__.__name__
+        new_ctx.task_name = task_name
+        new_ctx.task_id = task_id
+        new_ctx.max_subtasks = max_subtasks
+        new_ctx.sequential_subtasks = sequential_subtasks
+        new_ctx.parent = None
+        new_ctx.root_uuid = uuid.uuid4()
+        new_ctx.init_time = datetime.now(timezone.utc)
+        new_ctx._children_map = {}
+        new_ctx.source_estimator_name = None
+        new_ctx.source_task_name = None
+        if hasattr(estimator, '_parent_callback_ctx'):
+            parent_ctx = estimator._parent_callback_ctx
+            new_ctx._merge_with(parent_ctx)
+            new_ctx._propagation_depth = parent_ctx._propagation_depth + 1
+        else:
+            new_ctx._propagation_depth = 0
+        return new_ctx
+
+    def begin(self, *, estimator, X=None, y=None, metadata=None, reconstruction_attributes=None):
+        'Reference.'
+        self._call_hooks(
+            estimator,
+            hook_name="on_fit_task_begin",
+            X=X,
+            y=y,
+            metadata=metadata,
+            reconstruction_attributes=reconstruction_attributes,
+        )
+        return self
+
+    def end(self, *, estimator, X=None, y=None, metadata=None, reconstruction_attributes=None):
+        'Reference.'
+        return self._call_hooks(
+            estimator,
+            hook_name="on_fit_task_end",
+            X=X,
+            y=y,
+            metadata=metadata,
+            reconstruction_attributes=reconstruction_attributes,
+        )
+
+    def propagate(self, sub_estimator):
+        'Reference.'
+        bad_callbacks = [
+            callback.__class__.__name__
+            for callback in getattr(sub_estimator, "_skl_callbacks", [])
+            if isinstance(callback, AutoPropagatedCallback)
+        ]
+        if bad_callbacks:
+            raise TypeError(
+                f"The sub-estimator ({sub_estimator.__class__.__name__}) of a"
+                f" meta-estimator ({self.estimator_name}) can't have"
+                f" auto-propagated callbacks ({bad_callbacks})."
+                " Register them directly on the meta-estimator."
+            )
+
+        sub_estimator._parent_callback_ctx = self
+
+        callbacks_to_propagate = [
+            callback
+            for callback in self._callbacks
+            if isinstance(callback, AutoPropagatedCallback)
+            and (
+                callback.max_propagation_depth is None
+                or self._propagation_depth < callback.max_propagation_depth
+            )
+        ]
+        if callbacks_to_propagate and not hasattr(sub_estimator, "set_callbacks"):
+            warnings.warn(
+                f"The estimator {sub_estimator.__class__.__name__} does not support "
+                f"callbacks. The callbacks attached to {self.estimator_name} will not "
+                f"be propagated to this estimator."
+            )
+            callbacks_to_propagate = []
+
+        if callbacks_to_propagate:
+            self._propagated_callbacks = callbacks_to_propagate
+            curr_callbacks = getattr(sub_estimator, "_skl_callbacks", [])
+            sub_estimator.set_callbacks(*(curr_callbacks + callbacks_to_propagate))
+
+        try:
+            yield
+        finally:
+            if callbacks_to_propagate:
+                kept_callbacks = [
+                    cb
+                    for cb in sub_estimator._skl_callbacks
+                    if cb not in callbacks_to_propagate
+                ]
+                sub_estimator.set_callbacks(*kept_callbacks)
+            del sub_estimator._parent_callback_ctx
+"""
+    module = compile(source, '<sklearn callback readers>', 'exec', dont_inherit=True)
+    readers = next(item for item in module.co_consts if type(item) is CodeType)
+    return tuple(item for item in readers.co_consts if type(item) is CodeType)
+
+
+@lru_cache(maxsize=4)
+def _search_callback_initializer(fit):
+    # Bind the method the fit body actually calls to create its root context.
+    # An unrelated old method can still be present after an upstream rename.
+    site = _callback_references()[0]
+    pattern = list(get_instructions(site))
+    start = next(i for i, op in enumerate(pattern) if op.argval == 'initialize') - 1
+    end = next(i for i, op in enumerate(pattern) if op.argval == 'call_on_fit_task_begin')
+    pattern = pattern[start:end + 1]
+    ops = list(get_instructions(fit))
+    end = next((i for i, op in enumerate(ops) if op.argval == 'call_on_fit_task_begin'), -1)
+    window = ops[end + 1 - len(pattern):end + 1]
+    if len(window) == len(pattern) and all(
+            a.opname == b.opname and (b.argval == 'initialize' or a.argval == b.argval)
+            for a, b in zip(window, pattern)):
+        return window[1].argval
+    return None
+
+
+@lru_cache(maxsize=8)
+def _callback_storage_fields(start, *codes):
+    pending = list(zip(codes, _callback_references()[start:start + len(codes)], strict=True))
+    fields = {}
+    while pending:
+        code, known = pending.pop()
+        if (code.co_code != known.co_code or not _callback_cleanup_matches(code, known)
+                or code.co_argcount != known.co_argcount or code.co_flags != known.co_flags
+                or code.co_freevars != known.co_freevars or code.co_cellvars != known.co_cellvars
+                or code.co_kwonlyargcount != known.co_kwonlyargcount or code.co_posonlyargcount or code.co_varnames != known.co_varnames
+                or len(code.co_names) != len(known.co_names) or len(code.co_consts) != len(known.co_consts)):
+            return None
+        for expected, actual in zip(known.co_names + known.co_consts, code.co_names + code.co_consts):
+            if type(expected) is CodeType:
+                if type(actual) is not CodeType:
+                    return None
+                pending.append((actual, expected))
+                continue
+            if type(expected) is not type(actual):
+                return None
+            if expected in ('_skl_callbacks', '_parent_callback_ctx'):
+                if fields.setdefault(expected, actual) != actual:
+                    return None
+            elif expected != 'Reference.' and actual != expected:
+                return None
+    return fields['_skl_callbacks'], fields['_parent_callback_ctx']
+
+
+def _callback_cleanup_matches(code, known):
+    if code.co_exceptiontable == known.co_exceptiontable:
+        return True
+    # On CPython 3.15 the installed sklearn bytecode can omit coverage for
+    # NOT_TAKEN and the jumps around a comprehension's boolean filter.
+    # Reproduce that whole encoding from the reference, preserving every
+    # handler target, stack depth and all other protected instructions.
+    from ._named_dispatch import encode_cleanup_table
+    ops = list(get_instructions(known))
+    gaps = []
+    for i, op in enumerate(ops):
+        if op.opname == 'NOT_TAKEN':
+            start, end = op.offset, op.offset + 2
+            if (i > 0 and i + 2 < len(ops) and ops[i-1].opname == 'POP_JUMP_IF_TRUE'
+                    and ops[i+1].opname == 'JUMP_BACKWARD' and ops[i-1].argval == ops[i+2].offset):
+                start, end = ops[i-1].offset, ops[i+2].offset
+            gaps.append((start, end))
+    entries = list(Bytecode(known).exception_entries)
+    if not gaps or encode_cleanup_table(entries) != known.co_exceptiontable:
+        return False
+    result = []
+    for entry in entries:
+        begin = entry.start
+        for start, end in gaps:
+            if end <= begin or start >= entry.end:
+                continue
+            if begin < start:
+                result.append(entry._replace(start=begin, end=start))
+            begin = end
+        if begin < entry.end:
+            result.append(entry._replace(start=begin))
+    return encode_cleanup_table(result) == code.co_exceptiontable
+
+
+def _callback_event_fields(context_type):
+    begin = getattr_static(context_type, 'call_on_fit_task_begin', None)
+    end = getattr_static(context_type, 'call_on_fit_task_end', None)
+    propagate = getattr_static(context_type, 'propagate_callback_context', None)
+    if (type(begin) is not FunctionType or type(end) is not FunctionType
+            or type(propagate) is not FunctionType or propagate.__code__ is not _CONTEXTMANAGER_CODE
+            or not propagate.__closure__ or len(propagate.__closure__) != 1):
+        return None
+    # Use the generator actually captured by contextlib. Its public metadata
+    # can still point to an old method after a wrapper replacement.
+    try:
+        generator = propagate.__closure__[0].cell_contents
+    except ValueError:
+        return None
+    if type(generator) is not FunctionType:
+        return None
+    functions = (begin, end, generator)
+    for fn in functions:
+        if any(fn.__globals__.get(key, fn.__builtins__.get(key)) is not vars(builtins)[key]
+               for key in ('getattr', 'hasattr', 'list')):
+            return None
+    return _callback_storage_fields(3, *(fn.__code__ for fn in functions))
+
+
+def _search_has_callbacks(search, stock_fit, evaluator):
+    # The floor fit has no callback phase. An unfamiliar callback-capable
+    # implementation must keep the public estimator and arguments intact.
+    if (evaluator[1].co_argcount == 3 and getattr_static(GridSearchCV, 'set_callbacks', _MISSING) is _MISSING
+            and 'call_on_fit_task_begin' not in stock_fit.__code__.co_names):
+        return False
+    name = _search_callback_initializer(stock_fit.__code__)
+    if name is None:
+        return True
+    initializer = getattr_static(search, name, None)
+    if type(initializer) is not FunctionType or getattr_static(type(search), name, None) is not initializer:
+        return True
+    context_type = initializer.__globals__.get('CallbackContext')
+    public = modules.get('sklearn.callback')
+    if (type(public) is not ModuleType or type(context_type) is not type
+            or vars(public).get('CallbackContext') is not context_type):
+        return True
+    creator = getattr_static(context_type, '_from_estimator', None)
+    if type(creator) is not classmethod or type(creator.__func__) is not FunctionType:
+        return True
+    functions = (initializer, creator.__func__)
+    for fn in functions:
+        if any(fn.__globals__.get(key, fn.__builtins__.get(key)) is not vars(builtins)[key]
+               for key in ('getattr', 'hasattr')):
+            return True
+    fields = _callback_storage_fields(1, *(fn.__code__ for fn in functions))
+    if fields is None:
+        return True
+    registered, parent = fields
+    estimator = getattr_static(search, 'estimator', _MISSING)
+    for obj in (search, estimator) if type(estimator) is KernMD else (search,):
+        if (getattr_static(type(obj), '__getattribute__') is not object.__getattribute__
+                or getattr_static(type(obj), '__getattr__', _MISSING) is not _MISSING
+                or getattr_static(obj, parent, _MISSING) is not _MISSING):
+            return True
+        callbacks = getattr_static(obj, registered, _MISSING)
+        if callbacks is not _MISSING and (type(callbacks) is not list or len(callbacks)):
+            return True
+    return False
+
+
+def _eligibility(search, X, y, fit_params, has_callbacks):
+    if (type(search) is not GridSearchCV
+            or getattr_static(GridSearchCV, '__getattribute__') is not object.__getattribute__
+            or getattr_static(search, 'fit', _MISSING) is not getattr_static(GridSearchCV, 'fit')
+            or type(search.estimator) is not KernMD):
         return 'search_or_estimator_type'
-    if (type(search.n_jobs) is not int or search.n_jobs != 1
+    jobs = getattr_static(search, 'n_jobs', _MISSING)
+    if (type(jobs) is not int or jobs != 1
             or not (search.scoring is None or type(search.scoring) is str
                     and search.scoring == 'accuracy')
             or type(search.refit) is not bool):
         return 'search_options'
     if (fit_params or get_config().get('enable_metadata_routing', False)
             or get_config().get('array_api_dispatch', False)
-            or getattr(search, '_skl_callbacks', None)
-            or hasattr(search, '_parent_callback_ctx')
-            or getattr(search.estimator, '_skl_callbacks', None)):
+            or has_callbacks):
         return 'callbacks_or_metadata'
     # Keep unsupported array-like validation on the ordinary sklearn path.
     if (type(X) is not np.ndarray or X.ndim != 2 or X.dtype != np.dtype('float64')
@@ -186,7 +628,7 @@ class _FoldToken:
 
 
 class _FoldDataset:
-    """Only row indexing is supported; it is the inspected sklearn boundary."""
+    """Share full-row gathers and let NumPy evaluate other selectors."""
 
     def __init__(self, X):
         self._root = _FrozenMatrix(X)
@@ -205,11 +647,32 @@ class _FoldDataset:
         return self._root.as_array(dtype, copy)
 
     def __getitem__(self, key):
-        if type(key) is not tuple or len(key) != 2 or key[1] is not Ellipsis:
-            raise TypeError('Private fold store supports row indexing only.')
-        rows = key[0]
-        if type(rows) is not np.ndarray or rows.ndim != 1 or rows.dtype.kind not in 'iu':
-            raise TypeError('Private fold store requires explicit integer indices.')
+        rows = key
+        if type(key) is tuple and len(key) == 1:
+            rows, = key
+        elif type(key) is tuple and len(key) == 2:
+            rows, columns = key
+            if columns is not Ellipsis:
+                width = self._root.shape[1]
+                # Leave custom slice endpoints to NumPy. Their __index__ can
+                # have side effects and must run only once.
+                if not (type(columns) is slice and all(
+                        v is None or type(v) is int for v in (columns.start, columns.stop, columns.step))
+                        and columns.indices(width) == (0, width, 1)):
+                    return self._root.view()[key]
+        if type(rows) is np.ndarray and rows.ndim == 1 and rows.dtype.kind in 'iu':
+            return self._gather_rows(rows)
+        return self._root.view()[key]
+
+    def take(self, indices, axis=None, out=None, mode='raise'):
+        # ndarray.take requires a safe cast to intp, unlike advanced indexing.
+        if (out is None and type(axis) is int and axis in (0, -2) and type(mode) is str and mode == 'raise'
+                and type(indices) is np.ndarray and indices.ndim == 1 and indices.dtype.kind in 'iu'
+                and np.can_cast(indices.dtype, np.intp, casting='safe')):
+            return self._gather_rows(indices)
+        return self._root.view().take(indices, axis=axis, out=out, mode=mode)
+
+    def _gather_rows(self, rows):
         # Canonical intp keys retain order and duplicates. No value-based matching.
         indices = rows.astype(np.intp, copy=False)
         cache_key = (len(indices), indices.tobytes())
@@ -262,21 +725,258 @@ class _SharedFoldKernMD(KernMD):
         return self
 
 
-def _publicize_best(search):
-    fitted = vars(search).get('best_estimator_')
-    if type(fitted) is _SharedFoldKernMD:
-        public = KernMD(**fitted.get_params(deep=False))
-        # Final refit already used canonical fit, including its ownership copy
-        # and failed-fit cleanup. Preserve that state without another fit.
-        public.__dict__.update(vars(fitted))
-        search.best_estimator_ = public
+def _empty_hooks(self, estimator, hook_name, **kwargs):
+    # Only the path for an empty list matters. The loop body is never run.
+    result = False
+    evaluated_args = {}
+    for callback in self._callbacks:
+        result |= callback(self, estimator, hook_name, evaluated_args, **kwargs)
+    return result
 
 
-def _restore_scorer(search, previous):
-    if previous is _MISSING:
-        vars(search).pop('scorer_', None)
-    else:
-        search.scorer_ = previous
+@lru_cache(maxsize=8)
+def _empty_hook_dispatch(code):
+    def empty_path(body):
+        ops = list(get_instructions(body))
+        loop = next((i for i, op in enumerate(ops) if op.opname == 'FOR_ITER'), None)
+        if loop is None:
+            return None
+        target = ops[loop].argval
+        end = next((i for i, op in enumerate(ops) if op.offset == target), None)
+        if end is None or end <= loop:
+            return None
+        path = []
+        handlers = Bytecode(body).exception_entries
+        for i, op in enumerate(ops):
+            if loop < i < end:
+                continue
+            if any(e.start <= op.offset < e.end for e in handlers):
+                return None
+            if op.opname != 'EXTENDED_ARG':
+                path.append((op.opname.replace('LOAD_FAST_BORROW', 'LOAD_FAST'),
+                             None if i == loop else op.argval))
+            if op.opname == 'RETURN_VALUE':
+                return path
+        return None
+
+    known = _empty_hooks.__code__
+    if (code.co_argcount != known.co_argcount or code.co_posonlyargcount or code.co_kwonlyargcount
+            or not code.co_flags & CO_VARKEYWORDS or code.co_flags & CO_VARARGS
+            or code.co_varnames[:4] != known.co_varnames[:4]):
+        return False
+    reference = empty_path(known)
+    return reference is not None and empty_path(code) == reference
+
+
+def _fold_code_data(value):
+    # Marshal only plain immutable data. In particular, even a nested code
+    # object's exception handlers and resolved constant/name tables matter.
+    if type(value) is CodeType:
+        return (b'code', value.co_argcount, value.co_posonlyargcount, value.co_kwonlyargcount,
+                value.co_nlocals, value.co_stacksize, value.co_flags, value.co_code, value.co_exceptiontable,
+                value.co_names, value.co_varnames, value.co_freevars, value.co_cellvars,
+                _fold_code_data(value.co_consts))
+    if type(value) is tuple:
+        return b'tuple', tuple(_fold_code_data(item) for item in value)
+    if type(value) is slice:
+        return b'slice', _fold_code_data((value.start, value.stop, value.step))
+    if value is None or type(value) in (str, bytes, int, float, bool):
+        return value
+    raise ValueError('Unrecognized fold implementation constant')
+
+
+_FOLD_INPUT_OPERATIONS = (
+    ('get_namespace', 'sklearn.utils._array_api'), ('device', 'sklearn.utils._array_api'),
+    ('_check_method_params', 'sklearn.utils.validation'), ('_safe_split', 'sklearn.utils.metaestimators'),
+    ('_score', 'sklearn.model_selection._validation'), ('_num_samples', 'sklearn.utils.validation'),
+)
+
+
+def _fold_codes(run, fold):
+    # These are the direct sklearn consumers of private X, fold subsets or
+    # candidate estimators in the admitted fold implementation.
+    codes = [run, fold.__code__]
+    for name, provider in _FOLD_INPUT_OPERATIONS:
+        operation = fold.__globals__.get(name)
+        module = modules.get(provider)
+        if (type(module) is not ModuleType or type(operation) is not FunctionType
+                or operation is not vars(module).get(name) or operation.__globals__ is not vars(module)
+                or operation.__closure__ is not None or operation.__builtins__ is not vars(builtins)):
+            return None
+        codes.append(operation.__code__)
+    return tuple(codes)
+
+
+def _fold_release_digest(release, codes):
+    return sha256(marshal_dumps((release, _fold_code_data(codes)), 2)).hexdigest()
+
+
+# On a clean release, import sklearn.model_selection._validation as validation, then
+# _fold_release_digest(sklearn.__version__, _fold_codes(GridSearchCV._run_search.__code__,
+#                                                     validation._fit_and_score)).
+# Admit a new distribution only after reviewing its private-input consumers and
+# checking the public score, callback and ownership controls. Unknown releases
+# still use ordinary search. Runtime qualification requires no source files.
+_FOLD_RELEASES = frozenset({
+    # CPython 3.11.15
+    '3cec3f465c1fd952c63d42e8e840180a322234594f079cfe76a7ace3a28cd064',  # sklearn 1.6.1
+    '3e12e1a7846cc91c591b5bc9943bfcbfd530cdca1e4bc2d6b23109b40f5dc0de',  # sklearn 1.7.0
+    '2cb542a323b06d67f4103b82d1c0317d84957f94f2ae543280ae70cf659ab174',  # sklearn 1.8.0
+    '493215f173cbe5d97ee0c6e7ca2f05ff913fe17ed83f36e26cc2278f75163084',  # sklearn 1.9.1
+    # CPython 3.12.16
+    'c64237ffa69eb8422d34736d00b5477d5fb712176307ca818eac91900332c3f4',  # sklearn 1.6.1
+    '6de5e671f69c0d0743ccdaf3fb7211e05ff6a2bb45c5660e7f3d58d6de652467',  # sklearn 1.7.0
+    'cc02a5937e918a23c778e44a9cbd51f835da2ed4313e4f8e9390c7e2333eaacd',  # sklearn 1.8.0
+    '08f457ee4a011d58a11a77664ac1872ef5f09d78bf8dafc5180c4b78febc1b4d',  # sklearn 1.9.1
+    # CPython 3.13.15
+    '912509325df319b5bf273cc8c25c8107aefcdd5d062317ea8334f6fe037f5d1c',  # sklearn 1.6.1
+    '797f62b99e1aaab66c70039e651629477874643b62dcd4427f465575d0681318',  # sklearn 1.7.0
+    '0f8f2ba83a1d60ffacc5b3b7bf1b7745d6121810f2ef88ed91765e3f2a4c8045',  # sklearn 1.8.0
+    '3ea65d4814f51dcf9ad019323c8d7766cb0dbe431c5579170369de74fe3e4469',  # sklearn 1.9.1
+    # CPython 3.14.9
+    'ee0e292fd89e6204649988655b8ad815497574a87cf92529000d6736a4a4de53',  # sklearn 1.6.1
+    '01a87585bd17ce1ef785bfb9fdd4b076234970724a6cecc037694a07f9f9a75b',  # sklearn 1.7.0
+    'bca5f7f9dc90d5f303308d826c5098284488968817f9f4a13c16f34a6a931ef0',  # sklearn 1.8.0
+    'e74a3d11c427c597968be6281109fdd2ddacedbe13b9d21f768b8970ff771232',  # sklearn 1.9.1
+    # CPython 3.15.2
+    '2dacb0606ad7ec8c8ac8e47b1c05a1b6daad055cab5140528e28b81bb5d0410d',  # sklearn 1.6.1
+    '82b27210c52e1048febc19b3c54f4164b8928d3ef57c8a3e1526c83b0851e097',  # sklearn 1.7.0
+    '003cf895a5e712349db89bdc17126a20e0ff57f09f3faef872ef5c3f6d45f92d',  # sklearn 1.8.0
+    '41891ecddc86107a52f9971f741aed0a76bc8aad34a2df1ffb0122360912699f',  # sklearn 1.9.1
+    'cbedad60338ccf078531f0c2b31625ca3193fedf920ec8b7dbd24375500fab85',  # precompiled sklearn 1.9.1
+})
+_LAST_FOLD_RELEASE = None
+
+
+def _released_fold_operations(run, fold):
+    global _LAST_FOLD_RELEASE
+    release = vars(modules['sklearn']).get('__version__')
+    if type(release) is not str or release not in ('1.6.1', '1.7.0', '1.8.0', '1.9.1'):
+        return False
+    codes = _fold_codes(run, fold)
+    if codes is None:
+        return False
+    cached = _LAST_FOLD_RELEASE
+    if cached is not None and cached[0] == release and all(a is b for a, b in zip(codes, cached[1], strict=True)):
+        return cached[2]
+    try:
+        known = _fold_release_digest(release, codes) in _FOLD_RELEASES
+    except (ValueError, RuntimeError, PermissionError):
+        known = False
+    _LAST_FOLD_RELEASE = release, codes, known
+    return known
+
+
+_FOLD_DEFAULTS = dict(return_train_score=False, return_parameters=False, return_n_test_samples=False,
+                      return_times=False, return_estimator=False, split_progress=None, candidate_progress=None,
+                      error_score=np.nan)
+
+
+def _ordinary_fold_defaults(function):
+    options = function.__kwdefaults__
+    if (function.__defaults__ is not None or type(options) is not dict
+            or not all(type(key) is str for key in options)
+            or any(options.get(key, _MISSING) is not value for key, value in _FOLD_DEFAULTS.items())):
+        return False
+    code = function.__code__
+    if 'callback_ctx' in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]:
+        return (len(options) == len(_FOLD_DEFAULTS) + 2 and options.get('callback_ctx', _MISSING) is None
+                and options.get('caller', _MISSING) is None)
+    return len(options) == len(_FOLD_DEFAULTS)
+
+
+class _SharedCandidates:
+    def __init__(self, search, X, y, info):
+        self.search, self.X, self.y, self.info = search, X, y, info
+        self.store = None
+        self.run_code = None
+
+    def match_dispatch(self, fit_code, bindings):
+        run = getattr_static(self.search, '_run_search', None)
+        search_owner = modules.get(GridSearchCV.__module__)
+        owner = modules.get('sklearn.model_selection._validation')
+        fold = vars(owner).get('_fit_and_score') if type(owner) is ModuleType else None
+        if (type(search_owner) is not ModuleType or not _standard_run_search(run) or type(fold) is not FunctionType
+                or run.__globals__ is not vars(search_owner) or run.__defaults__ is not None
+                or run.__closure__ is not None or run.__builtins__ is not vars(builtins)
+                or fold.__globals__ is not vars(owner) or fold.__closure__ is not None
+                or fold.__builtins__ is not vars(builtins) or not _ordinary_fold_defaults(fold)
+                or not _released_fold_operations(run.__code__, fold)):
+            return False
+        if run.__code__.co_kwonlyargcount:
+            options = run.__kwdefaults__
+            if (type(options) is not dict or len(options) != 1 or type(next(iter(options))) is not str
+                    or options.get('callback_ctx', _MISSING) is not None):
+                return False
+        elif run.__kwdefaults__ is not None:
+            return False
+        # Verify the caller that actually supplied the candidate context. A
+        # wrapper can keep the released class method under its historical name.
+        frame = None
+        try:
+            frame = currentframe()
+            # match_dispatch <- local evaluate <- generated evaluator <- run
+            for _ in range(3):
+                frame = frame.f_back if frame is not None else None
+            if (frame is None or frame.f_code is not run.__code__ or frame.f_globals is not run.__globals__
+                    or frame.f_back is None or frame.f_back.f_code is not fit_code
+                    or frame.f_back.f_globals is not bindings):
+                return False
+        except (RuntimeError, PermissionError):
+            # An interpreter audit policy can disable this optional inspection.
+            return False
+        finally:
+            del frame
+        self.run_code = run.__code__
+        return True
+
+    def quiet_context(self, context, parent):
+        # Inspect the actual task context, after sklearn constructs it. An
+        # unfamiliar event dispatcher or an inherited context keeps stock data.
+        api = modules.get('sklearn.callback')
+        cls = vars(api).get('CallbackContext') if type(api) is ModuleType else None
+        if (cls is None or type(context) is not cls or type(parent) is not cls
+                or getattr_static(cls, '__getattribute__') is not object.__getattribute__
+                or getattr_static(cls, '__getattr__', _MISSING) is not _MISSING
+                or _callback_event_fields(cls) is None):
+            return False
+        for obj in (context, parent):
+            callbacks = getattr_static(obj, '_callbacks', _MISSING)
+            if (type(callbacks) is not list or callbacks
+                    or getattr_static(obj, 'source_estimator_name', _MISSING) is not None):
+                return False
+        dispatcher = getattr_static(context, '_call_hooks', None)
+        return (getattr_static(context, 'parent', _MISSING) is parent
+                and type(dispatcher) is FunctionType
+                and _empty_hook_dispatch(dispatcher.__code__)
+                and not any(key in vars(context) for key in
+                            ('call_on_fit_task_begin', 'call_on_fit_task_end', '_call_hooks',
+                             'propagate_callback_context')))
+
+    def fit_fold(self, function, context, estimator, features, targets, *args, **kwargs):
+        candidate_context = kwargs.get('callback_ctx', _MISSING)
+        owner = modules.get('sklearn.model_selection._validation')
+        task = vars(owner).get('_fit_and_score') if type(owner) is ModuleType else None
+        known = (type(function) is FunctionType and function is task and function.__globals__ is vars(owner)
+                 and _ordinary_fold_defaults(function) and _released_fold_operations(self.run_code, function))
+        if (not known or features is not self.X or targets is not self.y or type(estimator) is not KernMD
+                or vars(estimator).keys() != {'kernel', 'kernel_kws', 'naive_bayes'}
+                or context is not _MISSING and not self.quiet_context(candidate_context, context)):
+            if self.store is None:
+                self.info['reason'] = 'callbacks_or_metadata' if known else 'unrecognized_fold_task'
+            return function(estimator, features, targets, *args, **kwargs)
+        if self.store is None:
+            self.store = _FoldDataset(features)
+            self.info.update(route='shared', reason=None)
+        candidate = _SharedFoldKernMD(**estimator.get_params(deep=False))
+        return function(candidate, self.store, targets, *args, **kwargs)
+
+    def finish(self):
+        if self.store is not None:
+            try:
+                self.info.update(self.store.info())
+            finally:
+                self.store._tokens.clear()
 
 
 def _note_cleanup_error(error, cleanup_error):
@@ -289,12 +989,17 @@ def _note_cleanup_error(error, cleanup_error):
 
 
 def _uses_worker_processes(parallelism):
+    if parallelism is _UNVERIFIED_EXECUTOR:
+        return True  # An entered executor can differ from the active joblib context.
     if isinstance(parallelism, Parallel):
         # sklearn has already entered this executor. Parallel.__call__ uses
         # its configured backend and effective count even inside a new context.
-        return (not getattr(parallelism._backend, 'supports_sharedmem', False)
-                and parallelism._effective_n_jobs() > 1)
-    backend, configured_jobs = get_active_backend()
+        backend = parallelism._backend
+        return not getattr(backend, 'supports_sharedmem', False) and backend.effective_n_jobs(parallelism.n_jobs) > 1
+    active_backend = getattr(_joblib_parallel, 'get_active_backend', None)
+    if not callable(active_backend):
+        return joblib.effective_n_jobs(parallelism) > 1
+    backend, configured_jobs = active_backend()
     if getattr(backend, 'supports_sharedmem', False):
         return False
     requested_jobs = configured_jobs if parallelism is None else parallelism
@@ -305,7 +1010,7 @@ def _uses_worker_processes(parallelism):
         jobs = int(requested_jobs)
     except (TypeError, ValueError, OverflowError):
         return False  # Let the stock fit report invalid settings in its usual order.
-    return jobs not in (0, 1) and backend.effective_n_jobs(jobs) > 1
+    return jobs != 0 and backend.effective_n_jobs(jobs) > 1
 
 
 def _backing_memmap(value):
@@ -603,6 +1308,465 @@ def _reject_mapped_fold_contents(cv, n_jobs, checked_pairs=()):
             _reject_mapped_fold_pair(pair, n_jobs)
 
 
+def _record_init(self, cv):
+    self.cv = list(cv)
+
+
+def _record_count(self, X=None, y=None, groups=None):
+    """Reference for the direct stored-record protocol."""
+    return len(self.cv)
+
+
+def _record_split(self, X=None, y=None, groups=None):
+    """Reference for the direct stored-record protocol."""
+    for train, test in self.cv:
+        yield train, test
+
+
+# These public splitters generate their own indices. A new sklearn wrapper
+# for supplied records needs qualification even if it becomes a public class.
+_GENERATED_CV = {
+    name: vars(model_selection).get(name) for name in (
+        'BaseCrossValidator', 'BaseShuffleSplit', 'GroupKFold', 'GroupShuffleSplit',
+        'KFold', 'LeaveOneGroupOut', 'LeaveOneOut', 'LeavePGroupsOut', 'LeavePOut',
+        'PredefinedSplit', 'RepeatedKFold', 'RepeatedStratifiedKFold', 'ShuffleSplit',
+        'StratifiedGroupKFold', 'StratifiedKFold', 'StratifiedShuffleSplit', 'TimeSeriesSplit',
+    )
+}
+
+
+def _stored_cv(cv):
+    """Recognize prechecked records without constructing or iterating a splitter."""
+    has_count = False
+    for cls in type.__getattribute__(type(cv), '__mro__'):
+        namespace = type.__getattribute__(cls, '__dict__')
+        has_count |= 'get_n_splits' in namespace
+        module = namespace.get('__module__')
+        if type(module) is str and module.startswith('sklearn.'):
+            # Stop at the nearest sklearn owner. KFold, for example, also
+            # has a private base, but a user's KFold subclass generates rows.
+            if _GENERATED_CV.get(type.__getattribute__(cls, '__name__')) is not cls:
+                return (getattr_static(cls, 'get_n_splits', None) is not None
+                        and getattr_static(cls, 'split', None) is not None)
+            if cls is type(cv):
+                return False
+            break
+    # An external wrapper can implement the same stored count and split,
+    # including on a public sklearn base. Its constructor is qualified
+    # separately before copying any records.
+    if not has_count:
+        return False
+    count = getattr_static(cv, 'get_n_splits', None)
+    split = getattr_static(cv, 'split', None)
+    return (type(count) is FunctionType and type(split) is FunctionType
+            and _record_field(None, count.__code__, split.__code__) is not None)
+
+
+def _record_field(init, count, split):
+    # Compare code produced by this interpreter. Only a uniform field rename
+    # can vary. In particular a constructor can normalize just mapped inputs
+    # or retain a second record graph only for a particular fold count.
+    if len(split.co_names) != 1:
+        return None
+    field, = split.co_names
+    methods = ((count, _record_count), (split, _record_split))
+    if init is not None:
+        methods += ((init, _record_init),)
+    for code, reference in methods:
+        expected = reference.__code__
+        if (code.co_argcount != expected.co_argcount or code.co_kwonlyargcount or code.co_posonlyargcount
+                or code.co_code != expected.co_code or code.co_consts[1:] != expected.co_consts[1:]
+                or code.co_names != tuple(field if name == 'cv' else name for name in expected.co_names)
+                or code.co_freevars or code.co_cellvars or code.co_exceptiontable != expected.co_exceptiontable):
+            return None
+    return field
+
+
+_direct_record_field = lru_cache(maxsize=8)(_record_field)
+
+
+def _unfamiliar_splitter(cv):
+    cls = type(cv)
+    # PredefinedSplit can itself be loaded from a copy-on-write joblib file.
+    # Its generated rows are owning arrays, but split() still reads test_fold.
+    return ((cls is _GENERATED_CV['PredefinedSplit']
+             or _GENERATED_CV.get(type.__getattribute__(cls, '__name__')) is not cls)
+            and getattr_static(cv, 'split', None) is not None)
+
+
+def _needs_splitter_check(cv, *, selected=False):
+    if _unfamiliar_splitter(cv):
+        return True
+    cls = type(cv)
+    if (cv is None or issubclass(cls, Integral)
+            or _GENERATED_CV.get(type.__getattribute__(cls, '__name__')) is cls):
+        return False
+    # A checked splitter or evaluate_candidates override already passed
+    # sklearn's selection. It can forward split without a static method.
+    if selected or getattr_static(cls, '__getattr__', None) is not None:
+        return True
+    lookup = getattr_static(cls, '__getattribute__', None)
+    # A public replacement may not have been selected. Recognize a custom
+    # lookup without calling it, including one defined by an extension.
+    for base in type.__getattribute__(cls, '__mro__'):
+        namespace = type.__getattribute__(base, '__dict__')
+        if namespace.get('__getattribute__', _MISSING) is lookup:
+            return (type.__getattribute__(base, '__module__') != 'builtins'
+                    and base not in (np.ndarray, np.memmap, deque))
+    return False
+
+
+def _plain_cv_delegate(value):
+    # Native instance storage accounts for a plain delegate with normal
+    # object reduction. An extension object or a custom reduction can
+    # send additional state that is invisible to this traversal.
+    cls = type(value)
+    return (getattr_static(cls, '__new__') is object.__new__
+            and getattr_static(cls, '__reduce__') is object.__reduce__
+            and getattr_static(cls, '__reduce_ex__') is object.__reduce_ex__
+            and getattr_static(cls, '__getstate__', None) is object.__getstate__
+            and getattr_static(cls, '__setstate__', None) is None
+            and getattr_static(cls, '__getnewargs__', None) is None
+            and getattr_static(cls, '__getnewargs_ex__', None) is None)
+
+
+def _checked_fold_field(wrapper):
+    """Recognize the exact three-method protocol on the actual checked wrapper."""
+    cls = type(wrapper)
+    if (getattr_static(cls, '__getattribute__') is not object.__getattribute__
+            or getattr_static(cls, '__setattr__') is not object.__setattr__
+            or getattr_static(cls, '__new__') is not object.__new__
+            or any(vars(base).get('__slots__') for base in cls.__mro__)):
+        return None
+    init, count, split = (getattr_static(wrapper, name, None)
+                          for name in ('__init__', 'get_n_splits', 'split'))
+    if not all(type(method) is FunctionType for method in (init, count, split)):
+        return None
+    if (init.__globals__.get('list', init.__builtins__.get('list')) is not list
+            or count.__globals__.get('len', count.__builtins__.get('len')) is not len):
+        return None
+    field = _direct_record_field(init.__code__, count.__code__, split.__code__)
+    dictionary = getattr_static(wrapper, '__dict__', None)
+    if (field is not None and getattr_static(cls, field, _MISSING) is _MISSING
+            and type(dictionary) is GetSetDescriptorType and field in dictionary.__get__(wrapper)):
+        return field
+    return None
+
+
+_UNKNOWN_FOLD_STORAGE = ('Cannot verify the stored records of this scikit-learn splitter for '
+                         'process workers. Fit with n_jobs=1 or a threading backend.')
+
+
+def _checked_fold_records(wrapper, field):
+    state = getattr(wrapper, '__dict__', None)
+    if type(state) is dict and field is not None and field in state:
+        return state[field]
+    raise ValueError(_UNKNOWN_FOLD_STORAGE)
+
+
+def _check_record_metadata(wrapper, records, n_jobs, search, pairs=()):
+    # A pre-checked instance might have been constructed by a different
+    # implementation. Retained source folds can be distinct from the records
+    # read by its current split. Preserve stock metadata and its real aliases.
+    state = vars(wrapper)
+    if len(state) <= 1:
+        return
+    seen = {id(wrapper), id(search), id(records)}
+    _reject_mapped_objects(records, n_jobs)
+    for pair in _stored_fold_items(records):
+        seen.add(id(pair))
+        _reject_mapped_objects(pair, n_jobs)
+        seen.update(id(row) for row in _stored_fold_items(pair))
+    seen.update(id(row) for pair in pairs for row in pair)
+    _check_plain_fold_state([state], seen, _UNKNOWN_FOLD_STORAGE)
+
+
+def _fold_instance_state(value, guidance, container_base=None):
+    # Native descriptors expose physical storage without calling user lookup
+    # or iteration. A container subclass also has to account for everything
+    # it adds to the native class, including additional reduction hooks.
+    for cls in type.__getattribute__(type(value), '__mro__'):
+        namespace = type.__getattribute__(cls, '__dict__')
+        if cls is container_base:
+            container_base = None
+        for name, member in namespace.items():
+            if name == '__dict__':
+                if type(member) not in (GetSetDescriptorType, MemberDescriptorType):
+                    raise ValueError(guidance)
+                yield member.__get__(value)
+            elif type(member) is MemberDescriptorType and '__slots__' in namespace:
+                try:
+                    yield member.__get__(value)
+                except AttributeError:
+                    pass  # Unset native slot.
+            elif container_base is not None and not (
+                    name == '__weakref__' and type(member) is GetSetDescriptorType):
+                # Plain class metadata is inspectable. Methods, descriptors
+                # and other opaque additions will decline the whole graph.
+                yield member
+
+
+def _check_plain_splitter_state(wrapper, guidance=_UNKNOWN_FOLD_STORAGE, search=None, *, seen=None, visit=None):
+    if seen is None:
+        seen = set()
+    seen.update((id(wrapper), id(search)))
+    _check_plain_fold_state(list(_fold_instance_state(wrapper, guidance)),
+                            seen, guidance, visit)
+
+
+def _check_plain_fold_state(pending, seen, guidance, visit=None):
+    """Prove every unbound node is safe for native transport, or decline the graph."""
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if visit is not None and visit(item, pending):
+            continue
+        kind = type(item)
+        if type(kind) is not type:
+            raise ValueError(guidance)
+        if item is None or kind in (object, int, float, complex, bool, str, bytes, range):
+            continue
+        if issubclass(kind, np.generic):
+            dtype = np.generic.dtype.__get__(item)
+            if dtype.type is kind and dtype.kind in 'biufc' and dtype.metadata is None:
+                continue
+            raise ValueError(guidance)
+        if kind is np.ndarray:
+            if item.dtype.metadata is not None:
+                raise ValueError(guidance)
+            if item.dtype == object:
+                # A view's backing allocation does not establish which bytes
+                # hold initialized Python references. Inspect only the exact
+                # array's own ordinary, aligned object slots.
+                flags = item.flags
+                if (item.base is not None or not flags.owndata or not flags.aligned
+                        or not (flags.c_contiguous or flags.f_contiguous)):
+                    raise ValueError(guidance)
+                pending.extend(item.flat)
+            elif item.dtype.kind not in 'biufc' or _backing_memmap(item) is not None:
+                raise ValueError(guidance)
+            continue
+        if kind is SimpleNamespace:
+            pending.extend(_fold_instance_state(item, guidance))
+            continue
+        if issubclass(kind, dict):
+            pending.extend(dict.keys(item))
+            pending.extend(dict.values(item))
+            base = OrderedDict if issubclass(kind, OrderedDict) else dict
+        else:
+            base = next((cls for cls in (list, tuple, deque, set, frozenset) if issubclass(kind, cls)), None)
+            if base is None:
+                raise ValueError(guidance)
+            pending.extend(base.__iter__(item))
+        # OrderedDict has an instance dictionary. The other exact native
+        # shells have no additional user storage. Subclasses may add both
+        # attributes and slots, independent of their stored entries.
+        if kind is not base or base is OrderedDict:
+            pending.extend(_fold_instance_state(item, guidance, base))
+
+
+_SPLITTER_RNG_TYPES = tuple(
+    vars(np.random)[name] for name in (
+        'RandomState', 'Generator', 'SeedSequence', 'MT19937', 'PCG64', 'PCG64DXSM', 'Philox', 'SFC64',
+    ) if type(vars(np.random).get(name)) is type
+)
+
+
+def _numpy_rng_global(value):
+    module = getattr(value, '__module__', None)
+    if type(module) is not str or not (module == 'numpy.random' or module.startswith('numpy.random.')):
+        return False
+    name = getattr(value, '__name__', None)
+    owner = modules.get(module)
+    return (owner is not None and type(name) is str and vars(owner).get(name) is value
+            and getattr(value, '__qualname__', None) == name)
+
+
+def _splitter_rng_state(rng, reductions):
+    # Inspect exactly what NumPy will serialize. Earlier releases reconstruct
+    # from a name and state. Later releases also send the generator and seed.
+    reduced = rng.__reduce_ex__(HIGHEST_PROTOCOL)
+    if (type(reduced) is not tuple or len(reduced) != 3 or type(reduced[1]) is not tuple
+            or not _numpy_rng_global(reduced[0])):
+        raise ValueError(_UNKNOWN_FOLD_STORAGE)
+    # Some native reductions create temporary state arrays and dictionaries.
+    # Keep them alive while the surrounding graph uses their identities.
+    reductions.append(reduced)
+    for arg in reduced[1]:
+        if any(arg is cls for cls in _SPLITTER_RNG_TYPES):
+            continue
+        if type(arg) is FunctionType and _numpy_rng_global(arg):
+            continue
+        yield arg
+    yield reduced[2]
+
+
+def _splitter_frame_state(frame, pd):
+    # Check the numeric blocks, row/column labels and user metadata that
+    # pandas serializes. Index lookup caches do not travel with the axes.
+    blocks = getattr(frame._mgr, 'blocks', None)
+    metadata = frame._metadata
+    if (blocks is None or type(metadata) is not list
+            or any(type(key) is not str or key not in vars(frame) for key in metadata)):
+        raise ValueError(_UNKNOWN_FOLD_STORAGE)
+    for block in blocks:
+        values = block.values
+        if type(values) not in (np.ndarray, np.memmap) or values.dtype.kind not in 'biufc':
+            raise ValueError(_UNKNOWN_FOLD_STORAGE)
+        yield values
+        placement = getattr(getattr(block, 'mgr_locs', None), 'indexer', _MISSING)
+        if placement is _MISSING:
+            raise ValueError(_UNKNOWN_FOLD_STORAGE)
+        if type(placement) is slice:
+            yield from (placement.start, placement.stop, placement.step)
+        else:
+            yield placement
+    for axis in (frame.index, frame.columns):
+        if type(axis) is pd.RangeIndex:
+            yield from (axis.start, axis.stop, axis.step)
+        elif type(axis) is pd.Index:
+            labels = axis._data
+            if type(labels) is pd.arrays.StringArray:
+                labels = labels._ndarray
+            yield labels
+        else:
+            raise ValueError(_UNKNOWN_FOLD_STORAGE)
+        yield axis.name
+    yield frame.flags.allows_duplicate_labels
+    yield from (item for key, item in vars(frame).items() if key not in ('_mgr', '_flags', '_item_cache'))
+
+
+def _check_external_splitters(splitters, search, bind_array, records=(), prepared=(), *, backend,
+                              native_fallback=False):
+    """Check retained inputs even when public split() returns detached copies."""
+    pd = modules.get('pandas')
+    seen = {id(search), *prepared}
+    rng_reductions = []
+
+    def visit(value, pending):
+        kind = type(value)
+        if kind is np.ndarray or kind is np.memmap:
+            return bind_array(value)
+        if type(kind) is type and kind in _SPLITTER_RNG_TYPES:
+            pending.extend(_splitter_rng_state(value, rng_reductions))
+            return True
+        if pd is not None and kind is pd.DataFrame:
+            pending.extend(_splitter_frame_state(value, pd))
+            return True
+        # RepeatedKFold and RepeatedStratifiedKFold store a public class as
+        # their split factory. Workers import the same class by name.
+        if value is _GENERATED_CV['KFold'] or value is _GENERATED_CV['StratifiedKFold']:
+            return True
+        if kind is type and vars(builtins).get(type.__getattribute__(value, '__name__')) is value:
+            # A standard annotation such as int is imported by name.
+            return True
+        if pd is not None and (kind is pd.Index or kind is pd.RangeIndex or kind is pd.Series):
+            # Compact RangeIndex metadata and ordinary numeric selectors are
+            # fully inspectable. Include labels, names and user metadata.
+            state = vars(value)
+            if kind is pd.Series:
+                values = value._values
+                if type(values) not in (np.ndarray, np.memmap):
+                    raise ValueError(_UNKNOWN_FOLD_STORAGE)
+                pending.extend((values, value.index, value.name))
+                internal = ('_mgr', '_flags')
+            else:
+                pending.append(value.name)
+                internal = ('_references',)
+                data = state.get('_data')
+                if type(data) is np.ndarray and data.dtype.kind in 'biufc' and data.dtype.metadata is None:
+                    # Index.to_numpy can cache the exact backing array dtype.
+                    seen.add(id(data.dtype))
+            pending.extend(item for name, item in state.items() if name not in internal)
+            return True
+        if _GENERATED_CV.get(type.__getattribute__(kind, '__name__')) is kind:
+            # A custom splitter can delegate to a standard generator.
+            pending.extend(_fold_instance_state(value, _UNKNOWN_FOLD_STORAGE))
+            return True
+        if _plain_cv_delegate(value):
+            if native_fallback or not _needs_splitter_check(value):
+                # Ordinary configuration records, including sklearn's routing
+                # requests, use dictionary and slot storage like delegates.
+                if (type(kind) is not type or kind is object
+                        or getattr_static(kind, '__getattribute__') is not object.__getattribute__
+                        or not native_fallback and _joblib_queue(backend) is None
+                        or _custom_search_reducer(backend, kind, native_fallback=native_fallback)):
+                    return False
+                # A locally defined class can travel with the instance. Check
+                # its data attributes as well. Code captures have the same
+                # owning-array requirement as custom split methods.
+                for cls in type.__getattribute__(kind, '__mro__'):
+                    if cls is object:
+                        break
+                    for name, member in type.__getattribute__(cls, '__dict__').items():
+                        if (name not in ('__dict__', '__weakref__') and type(member) not in (
+                                FunctionType, staticmethod, classmethod, property, MemberDescriptorType)):
+                            pending.append(member)
+            pending.extend(_fold_instance_state(value, _UNKNOWN_FOLD_STORAGE))
+            return True
+        return False
+
+    for cv in splitters:
+        if id(cv) in seen:
+            continue
+        if getattr_static(cv, 'split', None) is None and not _plain_cv_delegate(cv):
+            raise ValueError(_UNKNOWN_FOLD_STORAGE)
+        _check_plain_splitter_state(cv, search=search, seen=seen, visit=visit)
+    _check_plain_fold_state(list(records), seen, _UNKNOWN_FOLD_STORAGE, visit)
+
+
+def _check_unadapted_folds(cv, n_jobs, search=None, *, backend=None):
+    """Verify stored folds without consuming an iterator or changing search.cv."""
+    guidance = ('This scikit-learn/joblib search implementation cannot prepare these '
+                'folds for process workers. Use owning numeric fold arrays in a list '
+                'or tuple, or run the search with n_jobs=1.')
+    if _GENERATED_CV.get(type.__getattribute__(type(cv), '__name__')) is type(cv):
+        # Native evaluation leaves the selected serializer in charge. Ordinary
+        # records need no queue adapter, but their full stored graph, including
+        # group-routing requests, must still be safe to send to workers.
+        def native_array(array):
+            return (array.dtype.kind in 'biufc' and array.dtype.metadata is None
+                    and not _needs_process_snapshot(array, _UNVERIFIED_EXECUTOR))
+
+        _check_external_splitters((cv,), search, native_array, backend=backend, native_fallback=True)
+        return
+    if _stored_cv(cv):
+        # With no worker adapter we cannot verify the emitted task indices.
+        # Reject a private mapping anywhere in the wrapper's plain state,
+        # including a stale secondary record list that a scorer could read.
+        _check_plain_splitter_state(cv, guidance, search)
+        field = _checked_fold_field(cv)
+        if field is None:
+            raise ValueError(guidance)
+        cv = _checked_fold_records(cv, field)
+    if cv is None or isinstance(cv, Integral):
+        return
+
+    def check_array(array):
+        _reject_mapped_objects(array, n_jobs)
+        if _needs_process_snapshot(array, n_jobs):
+            raise ValueError(guidance)
+
+    if type(cv) in (np.ndarray, np.memmap) and not cv.dtype.hasobject:
+        check_array(cv)
+        return
+    if type(cv) not in (list, tuple):
+        raise ValueError(guidance)
+    for pair in cv:
+        if type(pair) in (np.ndarray, np.memmap) and not pair.dtype.hasobject:
+            check_array(pair)
+            continue
+        if type(pair) not in (list, tuple):
+            raise ValueError(guidance)
+        for row in pair:
+            if type(row) in (np.ndarray, np.memmap) and not row.dtype.hasobject:
+                check_array(row)
+            elif type(row) not in (tuple, list) or not all(isinstance(i, Integral) for i in row):
+                raise ValueError(guidance)
+
+
 def _unchanged_checked_pair(pair, train, test, parallel):
     if type(pair) in (tuple, list, deque):
         return len(pair) == 2 and pair[0] is train and pair[1] is test
@@ -621,17 +1785,63 @@ def _unchanged_checked_pair(pair, train, test, parallel):
                for row, view in zip((train, test), pair))
 
 
+def _direct_cv_property(search):
+    return search.cv
+
+
+def _live_search_cv(search, name, previous, may_change, splits=None):
+    """Read a native CV field after split without rebinding a user getter."""
+    cls = type(search)
+    missing = _MISSING
+    value = getattr_static(search, name, missing)
+    declared = getattr_static(cls, name, missing)
+    if getattr_static(cls, '__getattribute__') is object.__getattribute__:
+        if type(declared) is property and value is declared:
+            getter = declared.fget
+            if type(getter) is FunctionType:
+                code = getter.__code__
+                if (code.co_code == _direct_cv_property.__code__.co_code and len(code.co_names) == 1
+                        and not code.co_exceptiontable and not code.co_freevars):
+                    field, = code.co_names
+                    value = getattr_static(search, field, missing)
+                    declared = getattr_static(cls, field, missing)
+        if value is not missing:
+            if value is not declared or getattr_static(type(declared), '__get__', None) is None:
+                return value
+            if type(declared) is MemberDescriptorType:
+                return declared.__get__(search)
+        elif getattr_static(cls, '__getattr__', missing) is missing:
+            return None
+    if splits is not None and splits.rows is not None:
+        # A custom record can change public state while sklearn unpacks it.
+        records = splits.checked_records
+        may_change |= (type(records) not in (list, tuple) or
+                       any(type(pair) not in (list, tuple, np.ndarray, np.memmap) for pair in records))
+    if may_change:
+        raise ValueError('Cannot verify dynamically computed CV after a custom splitter runs. '
+                         'Use an ordinary CV field, n_jobs=1 or a threading backend.')
+    return previous
+
+
 class _SelectedSplits:
     """Delegate split after the selected override has already been truth-tested."""
 
-    def __init__(self, selected, frame_executor=None):
+    def __init__(self, selected, frame_executor=None, check_state=None):
         self.selected = selected
         self.frame_executor = frame_executor
+        self.check_state = check_state
 
     def split(self, *args, **kwargs):
         if self.frame_executor is not None:
             _parallel_search_features(args[0], self.frame_executor, check_only=True)
-        return self.selected.split(*args, **kwargs)
+        rows = self.selected.split(*args, **kwargs)
+        if self.check_state is not None:
+            # Both supported evaluators collect the split before dispatch. A
+            # generator can retain new state even after its last yield.
+            if type(self.selected) is not _ProcessSplits:
+                rows = list(rows)
+            self.check_state(rows)
+        return rows
 
 
 @lru_cache(maxsize=8)
@@ -645,17 +1855,16 @@ def _joblib_queue(backend):
     """Return the expected backend, pool and live queue for joblib's process transports."""
     loky = isinstance(backend, LokyBackend)
     if loky:
-        from joblib.executor import MemmappingExecutor
-        from joblib.externals.loky.process_executor import _SafeQueue
-
-        backend_type, pool_name, pool_type = LokyBackend, '_workers', MemmappingExecutor
-        queue_name, queue_type = '_call_queue', _SafeQueue
+        backend_type, pool_name, queue_name = LokyBackend, '_workers', '_call_queue'
+        pool_type = getattr(modules.get('joblib.executor'), 'MemmappingExecutor', None)
+        queue_type = getattr(modules.get('joblib.externals.loky.process_executor'), '_SafeQueue', None)
     elif isinstance(backend, MultiprocessingBackend):
-        from joblib.pool import CustomizablePicklingQueue, MemmappingPool
-
-        backend_type, pool_name, pool_type = MultiprocessingBackend, '_pool', MemmappingPool
-        queue_name, queue_type = '_inqueue', CustomizablePicklingQueue
+        backend_type, pool_name, queue_name = MultiprocessingBackend, '_pool', '_inqueue'
+        pool_type = getattr(modules.get('joblib.pool'), 'MemmappingPool', None)
+        queue_type = getattr(modules.get('joblib.pool'), 'CustomizablePicklingQueue', None)
     else:
+        return None
+    if not isinstance(pool_type, type) or not isinstance(queue_type, type):
         return None
     pool = vars(backend).get(pool_name)
     if pool is None:
@@ -667,74 +1876,131 @@ def _joblib_queue(backend):
     if type(pool) is not pool_type:
         return None
     queue = vars(pool).get(queue_name)
-    if type(queue) is not queue_type:
+    if type(queue) is not queue_type or getattr_static(pool, queue_name, _MISSING) is not queue:
         return None
     return backend_type, pool, queue
 
 
-def _custom_search_reducer(backend, cls):
+def _custom_search_reducer(backend, cls, *, native_fallback=False):
     if cls in registered_reducers:
         return True
+    if native_fallback:
+        # An opaque executor may still inherit explicit joblib configuration.
+        # Check its declarations for custom serialization without treating the
+        # surrounding context as proof of which backend will submit a job.
+        configured = backend
+        if configured is None:
+            active = getattr(_joblib_parallel, 'get_active_backend', None)
+            configured = active()[0] if callable(active) else None
+        options = getattr_static(configured, 'backend_kwargs', None)
+        if type(options) is dict:
+            reducers = options.get('forward_reducers')
+            if isinstance(reducers, Mapping) and cls in reducers:
+                return True
+    transport = _joblib_queue(backend)
+    if transport is None and not native_fallback:
+        return False
+    if transport is not None:
+        backend_type, _, queue = transport
+        # These hooks run after split collection and can replace the reducer
+        # mapping before the batch is sent. Joblib permits a backend without
+        # start_call. An instance or subclass can still supply that optional hook.
+        for name in ('start_call', 'submit'):
+            if getattr_static(backend, name, _MISSING) is not getattr_static(backend_type, name, _MISSING):
+                return True
+        reducers = getattr_static(queue, '_reducers', None)
+        if isinstance(reducers, Mapping) and cls in reducers:
+            return True
+    if (isinstance(backend, LokyBackend)
+            or native_fallback and not isinstance(backend, MultiprocessingBackend)):
+        reduction = modules.get('joblib.externals.loky.backend.reduction')
+        get_name = getattr(reduction, 'get_loky_pickler_name', None)
+        if callable(get_name) and get_name() not in ('cloudpickle', 'pickle'):
+            return True
+        get_pickler = getattr(reduction, 'get_loky_pickler', None)
+        pickler = get_pickler() if callable(get_pickler) else None
+        if not callable(get_name) and isinstance(pickler, type):
+            cloud = getattr(getattr(reduction, 'cloudpickle', None), 'CloudPickler', None)
+            if pickler.__bases__ not in ((Pickler,), (cloud,)):
+                return True
+        for table in (getattr(reduction, '_dispatch_table', None), getattr_static(pickler, 'dispatch_table', None)):
+            if isinstance(table, Mapping) and cls in table:
+                return True
+    return False
+
+
+def _fold_serializer(backend, *, dispatch=False):
+    """Distinguish an explicit custom policy from an unrecognized joblib queue."""
     transport = _joblib_queue(backend)
     if transport is None:
-        return False
-    backend_type, _, queue = transport
-    # These hooks run after split collection and can replace the reducer
-    # mapping before the batch is sent.
-    for name in ('start_call', 'submit'):
-        if getattr_static(backend, name) is not getattr_static(backend_type, name):
-            return True
-    if backend_type is LokyBackend:
-        from joblib.externals.loky.backend import reduction
-
-        if reduction.get_loky_pickler_name() not in ('cloudpickle', 'pickle') or cls in reduction._dispatch_table:
-            return True
-        table = getattr_static(reduction.get_loky_pickler(), 'dispatch_table', None)
-        if isinstance(table, Mapping) and cls in table:
-            return True
-    reducers = vars(queue).get('_reducers') if queue is not None else None
-    return reducers is not None and cls in reducers
-
-
-def _native_fold_serializer(backend):
-    transport = _joblib_queue(backend)
-    if transport is None:
-        return False
+        joblib_backend = isinstance(backend, LokyBackend) or isinstance(backend, MultiprocessingBackend)
+        return ('unknown' if joblib_backend else 'external'), None
     backend_type, pool, queue = transport
     loky = backend_type is LokyBackend
+    reducers = None
+    if pool is None:
+        # Some executors create their pool after collecting the splits. An
+        # actual submission must identify the pool and its physical queue.
+        if dispatch:
+            return 'unknown', None
+    else:
+        # Never qualify a stale instance entry shadowed by a data descriptor,
+        # or guess where a new queue implementation stores its reducer table.
+        reducers = vars(queue).get('_reducers')
+        if type(reducers) is not dict or getattr_static(queue, '_reducers') is not reducers:
+            return 'unknown', None
+    pickler_policy = 'native'
     if loky:
-        from joblib.externals.loky.backend.reduction import get_loky_pickler_name
+        from joblib.externals.loky.backend import reduction
 
-        if get_loky_pickler_name() not in ('cloudpickle', 'pickle'):
-            return False
-    elif type(backend) is not MultiprocessingBackend:
-        return False
-
-    native_methods = _joblib_methods(backend_type)
+        base = reduction.get_loky_pickler()
+        name = reduction.get_loky_pickler_name()
+        cloud = getattr(getattr(reduction, 'cloudpickle', None), 'CloudPickler', None)
+        parents = base.__bases__ if isinstance(base, type) else ()
+        if len(parents) != 1 or type(name) is not str:
+            return 'unknown', None
+        parent = parents[0]
+        if not ((name == 'cloudpickle' and parent is cloud) or (name == 'pickle' and parent is Pickler)):
+            # set_loky_pickler(module) selects that module's Pickler as its
+            # immediate base. A renamed default alone is not a custom policy.
+            selected = getattr_static(modules.get(name), 'Pickler', None)
+            if selected is Pickler or selected is cloud or parent is not selected:
+                return 'unknown', None
+            # On the supported loky configuration, a no-argument selection
+            # uses the startup environment's choice (by default, its library
+            # default). The module/base match above is not evidence that a
+            # caller selected this class if loky itself now defaults to it.
+            default = getattr_static(reduction, 'DEFAULT_ENV', None)
+            startup = getattr_static(reduction, 'ENV_LOKY_PICKLER', None)
+            if (type(default) is not str or default not in ('cloudpickle', 'pickle') or type(startup) is not str
+                    or (name == startup and environ.get('LOKY_PICKLER') != name)):
+                return 'unknown', None
+            pickler_policy = 'custom'
+    native_methods = _joblib_methods(backend_type) | {'start_call'}
+    state = vars(backend)
+    forward = not native_methods.isdisjoint(state)
     for cls in type(backend).__mro__:
         if cls is backend_type:
             break
-        # A customized start_call can install a temporary submission observer.
-        if not native_methods.isdisjoint(vars(cls)):
-            return False
-    state = vars(backend)
-    if not native_methods.isdisjoint(state):
-        return False
+        forward |= not native_methods.isdisjoint(vars(cls))
+    # A backend can expose native methods on the instance, or customize
+    # submission while still delivering to the standard process pool.
+    # Show it the original batch and require that its pool actually gets it.
+    policy = 'forward' if forward and pickler_policy == 'native' else pickler_policy
     if pool is None:
-        # A task-collecting Parallel can postpone native pool creation.
-        # Recheck the real executor when dispatch actually begins.
-        return type(backend) is backend_type
+        return policy, None
     if not _joblib_methods(type(pool)).isdisjoint(vars(pool)) or not _joblib_methods(type(queue)).isdisjoint(vars(queue)):
-        return False
-    reducers = vars(queue).get('_reducers')
-    if type(reducers) is not dict:
-        return False
-    if not loky and (vars(pool).get('_forward_reducers') is not reducers
-                     or pool._quick_put is not queue._send):
-        return False
-    from joblib._memmapping_reducer import ArrayMemmapForwardReducer
+        return 'unknown', None
+    if not loky and getattr_static(pool, '_quick_put', None) is not getattr_static(queue, '_send', _MISSING):
+        return 'unknown', None
+    # Joblib fills even a caller's empty forward_reducers in place. Verify
+    # its actual array reducers while writing the batch. Dictionary identity
+    # cannot distinguish an unfamiliar default from a caller's own reducer.
+    return policy, reducers
 
-    return all(type(reducers.get(kind)) is ArrayMemmapForwardReducer for kind in (np.ndarray, np.memmap))
+
+def _native_fold_serializer(backend):
+    return _fold_serializer(backend)[0] == 'native'
 
 
 def _standard_search_reduction(search, *, allow_getstate=False):
@@ -752,6 +2018,17 @@ def _restore_fold_ndarray(value, writeable):
     array = np.asarray(value)
     array.flags.writeable = writeable
     return array
+
+
+def _fold_from_bytes(data, dtype, shape, writeable):
+    array = np.frombuffer(data, dtype=dtype).reshape(shape)
+    return array.copy() if writeable else array
+
+
+def _reject_fold_job(*args, **kwargs):
+    # Raise as an ordinary job error, outside both queue unpickling and
+    # sklearn's scorer/error_score handling.
+    raise PicklingError(_UNVERIFIED_FOLD_QUEUE)
 
 
 class _FoldNdarrayPayload:
@@ -879,7 +2156,7 @@ class _ProcessSplits:
     """Prepare sklearn's actual splits at dispatch without consuming public cv again."""
 
     def __init__(self, checked, parallel, cv=_MISSING, search=None, install_worker_state=None,
-                 native_checked=False):
+                 native_checked=False, checked_field=None):
         self.checked = checked
         self.native_checked = native_checked
         self.cv = cv
@@ -889,12 +2166,14 @@ class _ProcessSplits:
         self.make_checked = None
         self.rows = None
         self.fold_arrays = _FoldArrays()
+        self.fold_arrays.checked_field = checked_field
 
     def _bind_fold_ndarray(self, source, detached=None):
-        if type(source) not in (np.ndarray, np.memmap) or not (self.fold_arrays or _native_fold_serializer(self.parallel._backend)):
+        if type(source) not in (np.ndarray, np.memmap):
             return None
         # Both kinds already become owning ndarrays when DWD detaches them.
-        # A direct capture of the unsafe original must use the same values.
+        # Keep track even before the pool exists or its layout is known. A
+        # scorer may refer to the original, independently of the task indices.
         return self.fold_arrays.bind(source, detached)
 
     def _deferred_fold_array(self, source):
@@ -964,6 +2243,47 @@ class _ProcessSplits:
         return (self._worker_cv_error is not None or self._make_worker_cv is not None
                 or self._worker_cv is not cv)
 
+    @property
+    def checked_records(self):
+        return _checked_fold_records(self.checked, self.fold_arrays.record_field)
+
+    def _normalized_wrapper(self, records, pairs, memo):
+        # Reuse the actual splitter class, its scoring metadata and any pairs
+        # already prepared for the worker's public CV. A custom source record
+        # can yield different rows when visited at two positions.
+        projected = self.rows.copy()
+        repeated = {}
+        replacements = {**memo, id(self.search): self.search}
+        pending = {}
+        for i, (record, source, row) in enumerate(zip(_stored_fold_items(records), pairs, self.rows)):
+            key = id(record)
+            pair = row
+            if type(record) in (np.ndarray, np.memmap) and key in memo:
+                if memo[key] is not record:
+                    pair = memo[key]
+                elif key in self.fold_arrays:
+                    # The public CV defers this entire matrix until pickle
+                    # requests it. The checked CV needs the same snapshot.
+                    pending[key] = self._deferred_fold_array(record)
+                    pair = record
+            if pair is row and _unchanged_checked_pair(record, *source, self.parallel):
+                pair = record if source[0] is row[0] and source[1] is row[1] else row
+                pair = memo.get(key, pair)
+            projected[i] = repeated.setdefault((key, id(row[0]), id(row[1])), pair)
+            replacements[key] = projected[i]
+
+        state = vars(self.checked).copy()
+
+        def copy_wrapper():
+            resolved = {key: make() for key, make in pending.items()}
+            worker_records = [resolved.get(id(pair), pair) for pair in projected] if resolved else projected
+            prepared = object.__new__(type(self.checked))
+            graph = {**replacements, **resolved, id(records): worker_records, id(self.checked): prepared}
+            vars(prepared).update(deepcopy(state, graph))
+            return prepared
+
+        return copy_wrapper if pending else partial(_as_is, copy_wrapper())
+
     def _prepare_wrappers(self, memo, prepare, checked_changed, pairs):
         # Only the selected splitter was unpacked. Its yielded rows are in
         # the memo already, including references stored by custom records.
@@ -979,21 +2299,32 @@ class _ProcessSplits:
                 return prepare(value) is not value
             return False
 
-        wrappers = {self.checked: checked_changed} if self.native_checked else {}
-        if type(self.cv) is _ITERABLE_CV:
-            wrappers.setdefault(self.cv, False)
+        # The checked and public splitters may compare equal or be unhashable.
+        # Only identical objects share the same records and prepared copy.
+        wrappers = [self.checked] if self.native_checked else []
+        if _stored_cv(self.cv) and (not wrappers or self.cv is not self.checked):
+            wrappers.append(self.cv)
         changed_pairs = set()
         if checked_changed and self.cv is not self.checked:
-            changed_pairs = {id(pair) for pair, (train, test) in zip(self.checked.cv, pairs)
+            changed_pairs = {id(pair) for pair, (train, test) in zip(self.checked_records, pairs)
                              if memo[id(train)] is not train or memo[id(test)] is not test}
+        unchanged = []
+        to_copy = []
         for wrapper in wrappers:
-            changed = needs_copy(wrapper.cv)
-            for pair in _stored_fold_items(wrapper.cv):
+            records = (self.checked_records if wrapper is self.checked
+                       else _checked_fold_records(wrapper, self.fold_arrays.record_field))
+            if wrapper is not self.checked:
+                _check_record_metadata(wrapper, records, self.parallel, self.search)
+            changed = needs_copy(records)
+            for pair in _stored_fold_items(records):
                 changed |= needs_copy(pair) or id(pair) in changed_pairs
                 for row in _stored_fold_items(pair):
                     changed |= needs_copy(row)
-            wrappers[wrapper] |= changed
-        if not any(wrappers.values()):
+            if changed or (wrapper is self.checked and self.native_checked and checked_changed):
+                to_copy.append(wrapper)
+            else:
+                unchanged.append((wrapper, records))
+        if not to_copy:
             return {}
 
         # Preserve the wrappers, their shared records and metadata as one graph.
@@ -1002,36 +2333,56 @@ class _ProcessSplits:
         # the prepared wrapper should observe a failure from that hook.
         graph = {**memo, id(self.search): self.search}
         factories = {}
-        for wrapper, changed in wrappers.items():
-            if not changed:
-                graph[id(wrapper)] = wrapper
-                graph[id(wrapper.cv)] = wrapper.cv
-                for pair in _stored_fold_items(wrapper.cv):
-                    graph[id(pair)] = pair
-        for wrapper, changed in wrappers.items():
-            if changed:
-                copied = graph.copy()
-                try:
-                    prepared = deepcopy(wrapper, copied)
-                except Exception as error:
-                    def failed(failure=BaseException.with_traceback(error, None)):
-                        raise BaseException.with_traceback(failure, None)
+        for wrapper, records in unchanged:
+            graph[id(wrapper)] = wrapper
+            graph[id(records)] = records
+            for pair in _stored_fold_items(records):
+                graph[id(pair)] = pair
+        for wrapper in to_copy:
+            copied = graph.copy()
+            try:
+                prepared = deepcopy(wrapper, copied)
+            except Exception as error:
+                def failed(failure=BaseException.with_traceback(error, None)):
+                    raise BaseException.with_traceback(failure, None)
 
-                    factories[wrapper] = failed
-                else:
-                    graph = copied
-                    factories[wrapper] = lambda value=prepared: value
+                factories[id(wrapper)] = failed
+            else:
+                graph = copied
+                factories[id(wrapper)] = lambda value=prepared: value
         return factories
 
     def split(self, *args, **kwargs):
         # The exact sklearn wrapper has already collected even a one-pass cv.
         # It unpacks each pair inside split(), before yielding the two indices.
-        _reject_mapped_objects(self.checked.cv, self.parallel)
-        for pair in self.checked.cv:
+        self.fold_arrays.record_field = _checked_fold_field(self.checked)
+        if (self.fold_arrays.record_field is None
+                or _stored_cv(self.cv) and self.cv is not self.checked
+                and _checked_fold_field(self.cv) != self.fold_arrays.record_field):
+            def check_stored():
+                _check_plain_splitter_state(self.checked, search=self.search)
+                public = self.search.cv
+                if _stored_cv(public):
+                    if public is not self.checked:
+                        _check_plain_splitter_state(public, search=self.search)
+                elif not isinstance(public, Iterator) and _explicit_folds(public):
+                    _check_unadapted_folds(public, self.parallel)
+
+            check_stored()
+            # A public implementation can also generate new indices. Validate
+            # its actual rows and any state it retained during iteration.
+            pairs = list(self.checked.split(*args, **kwargs))
+            _check_unadapted_folds(pairs, self.parallel)
+            check_stored()
+            return iter(pairs)
+        records = self.checked_records
+        _reject_mapped_objects(records, self.parallel)
+        for pair in records:
             _reject_mapped_objects(pair, self.parallel)
         # Collect references before taking snapshots: records may reuse index
         # buffers. Check the yielded rows without iterating custom pairs again.
         pairs = list(self.checked.split(*args, **kwargs))
+        _check_record_metadata(self.checked, records, self.parallel, self.search, pairs)
         self._make_worker_cv = None
         self._worker_cv_error = None
         self.rows = []
@@ -1092,11 +2443,11 @@ class _ProcessSplits:
         # A serialized caller can be inspected by a scorer in the worker.
         # Keep ordinary public containers and named fields in that copy too.
         containers = (list, tuple, deque, np.ndarray, np.memmap)
-        if self.native_checked or type(self.cv) is _ITERABLE_CV:
+        if self.native_checked or _stored_cv(self.cv):
             factories = self._prepare_wrappers(memo, prepare, checked_changed, pairs)
-            self.make_checked = factories.get(self.checked)
-        if type(self.cv) is _ITERABLE_CV:
-            make_cv = factories.get(self.cv)
+            self.make_checked = factories.get(id(self.checked))
+        if _stored_cv(self.cv):
+            make_cv = factories.get(id(self.cv))
             self._worker_cv = self.cv
             if make_cv is not None:
                 self._defer_worker_cv(make_cv)
@@ -1115,7 +2466,7 @@ class _ProcessSplits:
             different_records = False
             custom_records = False
             for i, (pair, public_pair) in enumerate(zip_longest(
-                    self.checked.cv, _stored_fold_items(self.cv), fillvalue=_MISSING)):
+                    self.checked_records, _stored_fold_items(self.cv), fillvalue=_MISSING)):
                 if public_pair is not pair:
                     different_records = True
                 if public_pair is _MISSING:
@@ -1159,14 +2510,15 @@ class _ProcessSplits:
                     self._worker_cv = self.cv
         else:
             self._worker_cv = self.rows
-        if not self.native_checked and getattr(self.search, '_checked_cv_orig', None) is self.checked:
+        field = self.fold_arrays.checked_field
+        if not self.native_checked and field is not None and getattr(self.search, field, None) is self.checked:
             # Preserve sklearn's own checked folds when they transport the
             # same rows, including native two-element lists and matrix views.
-            original = self.checked.cv
+            original = self.checked_records
             if (checked_changed or type(original) is not list or len(original) != len(self.rows)
                     or any(not _unchanged_checked_pair(pair, train, test, self.parallel)
                            for pair, (train, test) in zip(original, self.rows))):
-                self.make_checked = lambda: check_cv(self.rows)
+                self.make_checked = self._normalized_wrapper(original, pairs, memo)
         if self.make_checked is not None or self.needs_worker_cv(self.search.cv):
             self.install_worker_state(self.parallel)
         elif self.fold_arrays:
@@ -1534,6 +2886,47 @@ class _WorkerReductionGraph:
         return self.replay(value, True)
 
 
+def _source_fold_records(make, bindings, memo):
+    """Use the original array identities in a standard worker search's prepared fold records."""
+    prepared = make()
+    if id(prepared) in memo:
+        return memo[id(prepared)]
+    checked = _stored_cv(prepared)
+    records = _checked_fold_records(prepared, bindings.record_field) if checked else prepared
+    if id(records) not in memo:
+        # Stacked arrays and numeric two-row records can themselves be a
+        # scorer's capture. Replace each bound leaf at its own position.
+        # Only native shells are copied. Opaque rows and ordinary arrays
+        # retain their existing serialization and identity.
+        pending = [records]
+        seen = set()
+        while pending:
+            item = pending.pop()
+            key = id(item)
+            if key in memo or key in seen:
+                continue
+            if type(item) in (list, tuple, deque):
+                seen.add(key)
+                pending.extend(item)
+            else:
+                payload = bindings.get(key)
+                source = payload.source if payload is not None and item is payload.detached else None
+                memo[key] = item if source is None else source
+        records_copy = deepcopy(records, memo)
+        memo[id(records)] = records_copy
+    if not checked:
+        return memo[id(records)]
+
+    # The checked splitter and public CV may share entire records as well
+    # as indices. Reuse the same memo for both. Its already prepared custom
+    # metadata keeps its objects and remaps references in native containers.
+    result = object.__new__(type(prepared))
+    memo[id(prepared)] = result
+    replacements = {key: partial(_as_is, value) for key, value in memo.items() if key != id(memo)}
+    vars(result).update(_worker_pickle_state(vars(prepared), replacements, _MISSING, ()))
+    return result
+
+
 class _WorkerCVFactory:
     def __init__(self, splits):
         self.splits = splits
@@ -1542,13 +2935,13 @@ class _WorkerCVFactory:
         return self.splits.worker_cv
 
     def source_records(self):
-        records = self.splits.cv if type(self.splits.cv) is tuple else self.splits.checked.cv
+        records = self.splits.cv if type(self.splits.cv) is tuple else self.splits.checked_records
         return records if type(records) in (tuple, list) else ()
 
     def constructor_cv(self):
         splits = self.splits
         prepared = self()
-        records = splits.checked.cv
+        records = splits.checked_records
         if prepared is not splits.rows or type(records) not in (tuple, list):
             return prepared
         # The normalized splitter creates a fresh pair at each position. A
@@ -1865,6 +3258,10 @@ class _WorkerPickleState:
         self.raw_captures = None
         self.applied_raw = None
         self.conflicting_captures = False
+        self.unverified_array = False
+        self.fold_checks = []
+        self.checked_field = getattr(batch.fold_arrays, 'checked_field', None)
+        self.bind_originals = batch.bind_originals
         self.deferred_replacements = batch.deferred_replacements
         if self.replacements is not None:
             self.track_search(pickler, self.replacements)
@@ -1988,7 +3385,7 @@ class _PayloadPickleState(_WorkerPickleState):
 
 _PERSISTENT_ID = Pickler.persistent_id
 _LIVE_PERSISTENT_ID = isdatadescriptor(_PERSISTENT_ID)
-_WorkerArrayPolicy = namedtuple('_WorkerArrayPolicy', 'native wrappers bindings')
+_WorkerArrayPolicy = namedtuple('_WorkerArrayPolicy', 'native wrappers bindings transports')
 _PICKLER_EXACT_DICT_LOOKUP = implementation.name == 'cpython' and version_info >= (3, 13)
 
 
@@ -2152,13 +3549,38 @@ class _WorkerPickleStream(Pickler):
         bindings = tuple(state.bindings)
         if state.graph is not None and (state.start is not None or state.ends):
             raise PicklingError(_OWNING_FOLD_MESSAGE)
+        if state.unverified_array:
+            raise PicklingError(_UNVERIFIED_FOLD_QUEUE)
+        checks = []
+        if state.fold_checks:
+            memo = self.memo.copy()
+            search = memo.get(id(state.search)) if state.bind_originals and state.raw_captures is False else None
+            for original, payload in state.fold_checks:
+                if id(original) not in memo:
+                    raise PicklingError(_UNVERIFIED_FOLD_QUEUE)
+                expected = payload.snapshot()
+                aliases = None
+                if search is not None and payload.source is not None:
+                    source = memo.get(id(payload.source))
+                    if source is not None:
+                        # A late policy can separate the detached row from
+                        # its own transport payload as well as from the raw
+                        # source. Any of them may occur in the public graph.
+                        prepared = tuple(memo[key][0] for key in (id(expected), id(payload)) if key in memo)
+                        if prepared:
+                            aliases = source[0], prepared
+                checks.append((memo[id(original)][0], aliases,
+                               expected.shape, expected.dtype.str, expected.tobytes()))
+            checks = (None if search is None else search[0], checks, state.checked_field)
         if state.replacements is not None and (state.conflicting_captures
                                                or (state.applied_raw and state.raw_captures is None)):
             raise PicklingError("The mapped fold capture policy does not match the completed batch. "
                                 "Build the folds from owning indices before creating the search and scorer.")
         if state.graph is None:
+            if checks:
+                return _load_worker_items, (serialized, bindings, state.id_prefix, (), None, checks)
             return (_load_worker_items, (serialized, bindings, state.id_prefix)) if bindings else (loads, (serialized,))
-        if not bindings and not state.scoped_ids:
+        if not bindings and not state.scoped_ids and not checks:
             return loads, (serialized,)
         views = state.graph.views
         plan = frozenset(key for key, view in views.items()
@@ -2171,7 +3593,7 @@ class _WorkerPickleStream(Pickler):
                 receiver = memo[id(view.scope.source)][0]
                 for point in view.points:
                     observations[memo[id(point)][0]] = (point, receiver)
-        return _load_worker_items, (serialized, bindings, state.id_prefix, plan, observations)
+        return _load_worker_items, (serialized, bindings, state.id_prefix, plan, observations, checks)
 
 
 _OWNING_FOLD_MESSAGE = ('Could not verify the original batch and its fold indices in the custom pickler\'s primary stream. '
@@ -2180,15 +3602,13 @@ _UNVERIFIED_MAP_LAYOUT = ('Could not verify the native layout of an overlapping 
                           'Build the folds and scorer from owning arrays before fitting.')
 _PANDAS_SELECTOR_TRANSPORT = ('Cannot preserve mapped pandas fold indices with this worker serializer. '
                               'Build the folds and scorer with owning indices before fitting.')
+_UNVERIFIED_FOLD_QUEUE = ('Cannot verify the joblib queue used to serialize mapped fold indices and scorer references. '
+                          'Build the folds and scorer with owning indices or fit serially with n_jobs=1.')
 
 
-def _stock_worker_pickler(base):
-    from multiprocessing.reduction import ForkingPickler
+def _stock_loky_pickler(base):
     from joblib.externals.loky.backend import reduction
-    from joblib.pool import CustomizablePickler
 
-    if base is CustomizablePickler or base is ForkingPickler:
-        return True
     if base is not reduction.get_loky_pickler():
         return False
     name = reduction.get_loky_pickler_name()
@@ -2203,18 +3623,18 @@ def _cache_pickler_type(make):
     # from it, so neither cache keys nor values may keep the classes alive.
     adapters = WeakValueDictionary()
 
-    def reuse(base):
-        key = id(base)
+    def reuse(base, *, loky):
+        key = id(base), loky
         adapter = adapters.get(key)
         if adapter is None:
-            adapter = adapters[key] = make(base)
+            adapter = adapters[key] = make(base, loky=loky)
         return adapter
 
     return reuse
 
 
 @_cache_pickler_type
-def _worker_pickler_type(base):
+def _worker_pickler_type(base, *, loky):
     native_lookup = base.__getattribute__
 
     class BatchPickler(base, _WorkerPickleStream):
@@ -2244,7 +3664,7 @@ def _worker_pickler_type(base):
                         registered(value)
                         raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
                 elif ((kind is _FoldNdarrayPayload and registered is missing)
-                      or (kind is not _FoldNdarrayPayload and registered is arrays.native[kind])):
+                      or (kind is not _FoldNdarrayPayload and registered is not None and registered is arrays.native[kind])):
                     # A dynamic table still gets its one native lookup. Only
                     # adapt the queue's own reducer or DWD's payload default.
                     registered = arrays.wrappers[kind]
@@ -2260,6 +3680,28 @@ def _worker_pickler_type(base):
                 # The backend's override or active dispatch table handled this
                 # value. Its hook ran once and any exception already propagated.
                 raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
+            if not search and not selector and not used_array_wrapper and bindings:
+                if kind is _FoldNdarrayPayload or id(value) in arrays.transports:
+                    # The independent comparison itself must use its qualified
+                    # transport even if an inner pickler replaces its table.
+                    state.unverified_array = True
+                else:
+                    payload = bindings.get(id(value))
+                    if state.bind_originals and not state.capture_policy(self):
+                        if payload is None and bindings.overlapping_map(value) is not None:
+                            payload = bindings.detached_view(value)
+                    elif payload is not None and value is payload.source:
+                        # Opaque user search state owns its raw captures.
+                        payload = None
+                    if payload is not None:
+                        if value.dtype.kind not in 'biufc' or value.dtype.metadata is not None:
+                            state.unverified_array = True
+                        else:
+                            # Preserve the real source as pickle's reduction
+                            # target (including NEWOBJ's exact-class check).
+                            # The worker verifies the actual restored object,
+                            # including when no prepared alias was serialized.
+                            state.fold_checks.append((value, payload))
             if reduced is NotImplemented:
                 # A native reducer returned an invalid reduction. Let pickle
                 # reject it without invoking that reducer again.
@@ -2274,6 +3716,18 @@ def _worker_pickler_type(base):
                         or any(type(key) is not str or key not in public or public[key] is not item
                                for key, item in saved.items())):
                     raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
+            if search and replacements and bindings and state.bind_originals and state.raw_captures is False:
+                # The public and checked search folds can travel in the same
+                # graph as a scorer's direct capture. Preserve that alias in
+                # the native pickler even when its array policy reconstructs
+                # a distinct, correctly valued (possibly read-only) array.
+                table = _pickler_dispatch_table(self)
+                if (state.fold_checks or type(table) is not dict or any(
+                        reducer is None or dict.get(table, kind) is not reducer
+                        for kind, reducer in arrays.native.items())):
+                    memo = {}
+                    replacements = {key: partial(_source_fold_records, make, bindings, memo)
+                                    for key, make in replacements.items()}
             return _worker_search_reduction(reduced, replacements, state.graph) if search else reduced
 
     id_descriptor = getattr_static(base, 'persistent_id')
@@ -2301,7 +3755,7 @@ def _worker_pickler_type(base):
     stock_lookup = (native_lookup is Pickler.__getattribute__
                     and getattr_static(base, '__getattr__', _MISSING) is _MISSING
                     and not isdatadescriptor(getattr_static(base, 'reducer_override', None)))
-    if _LIVE_PERSISTENT_ID and stock_lookup and _stock_worker_pickler(base):
+    if _LIVE_PERSISTENT_ID and stock_lookup and (not loky or _stock_loky_pickler(base)):
         def read_stock_reducer(pickler):
             state = vars(pickler)
             selected = state.get('_dwd_lookup_reducer', False)
@@ -2391,16 +3845,24 @@ class _SubmissionPool:
                 worker.forwarded = True
                 if outgoing is batch:
                     return worker
-                return _WorkerSearchBatch(outgoing, worker.backend, worker.search, worker.replacements)
+                # Multiprocessing submits a traceback wrapper around the
+                # registered batch. Keep the fold bindings on that submission.
+                wrapped = type(worker)(outgoing, worker.backend, worker.search, worker.replacements)
+                wrapped.fold_arrays = worker.fold_arrays
+                wrapped.bind_originals = worker.bind_originals
+                wrapped.deferred_replacements = worker.deferred_replacements
+                wrapped.result_token = worker.result_token
+                return wrapped
         return outgoing
 
     def submit(self, fn, *args, **kwargs):
         return self.pool.submit(self.adapt(fn, fn), *args, **kwargs)
 
     def apply_async(self, func, *args, **kwargs):
-        from joblib._utils import _TracebackCapturingWrapper
-
-        batch = func.func if type(func) is _TracebackCapturingWrapper else func
+        traceback_wrapper = getattr(modules.get('joblib._utils'), '_TracebackCapturingWrapper', None)
+        if traceback_wrapper is None:
+            raise RuntimeError('The joblib worker wrapper changed during search. Use n_jobs=1.')
+        batch = func.func if type(func) is traceback_wrapper else func
         return self.pool.apply_async(self.adapt(batch, func), *args, **kwargs)
 
 
@@ -2430,6 +3892,30 @@ def _dispatch_native_batch(parallel, dispatch, worker):
                 state[attr] = pool.pool
 
 
+_UNVERIFIED_WORKER_RESULTS = ('Cannot verify every worker result passed through fold preparation. '
+                              'Use owning fold and scorer arrays or fit with n_jobs=1.')
+_PreparedResult = namedtuple('_PreparedResult', 'token index value')
+_PreparedItems = namedtuple('_PreparedItems', 'token items')
+
+
+class _PreparedBatch:
+    """Mark results only when executing the batch restored by the worker serializer."""
+
+    def __init__(self, token, loader, arguments):
+        self.token = token
+        self.batch = loader(*arguments)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, 'batch'), name)
+
+    def __call__(self, *args, **kwargs):
+        results = self.batch(*args, **kwargs)
+        if type(results) not in (list, tuple):
+            # Multiprocessing returns a traceback object when a job raises.
+            return results
+        return [_PreparedResult(self.token, i, value) for i, value in enumerate(results)]
+
+
 class _WorkerSearchBatch:
     """Adapt one search's outgoing reduction without modifying the search."""
 
@@ -2442,15 +3928,17 @@ class _WorkerSearchBatch:
         self.fold_arrays = None
         self.bind_originals = False
         self.deferred_replacements = None
+        self.result_token = None
 
     def __len__(self):
         return len(self.batch)
 
     def __getitem__(self, index):
-        return self.batch[index]
+        # Iterating an outgoing envelope would expose the unprepared jobs.
+        raise ValueError(_UNVERIFIED_WORKER_RESULTS)
 
     def __call__(self):
-        return self.batch()
+        raise ValueError(_UNVERIFIED_WORKER_RESULTS)
 
     def __reduce_ex__(self, protocol):
         if self.data is not None:
@@ -2458,15 +3946,19 @@ class _WorkerSearchBatch:
             # items. Its private marker also carries the actual protocol.
             if self.fold_arrays and self.fold_arrays.selector_buffers:
                 raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
-            return _as_is, (_ExternalSerialization(self, protocol),)
-        if self.replacements is None and self.deferred_replacements is None and not _native_fold_serializer(self.backend):
+            items = _ExternalSerialization(self, protocol)
+            return _PreparedItems, (self.result_token, items)
+        if (not self.fold_arrays and self.replacements is None and self.deferred_replacements is None
+                and not _native_fold_serializer(self.backend)):
             # The active loky pickler can change after split preparation.
-            if self.fold_arrays and self.fold_arrays.selector_buffers:
-                raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
-            return _as_is, (self.batch,)
-        return self.encode(protocol)
+            reduction = _as_is, (self.batch,)
+        else:
+            reduction = self.encode(protocol)
+        if self.result_token is None:
+            return reduction
+        return _PreparedBatch, (self.result_token, *reduction)
 
-    def _array_reducers(self, native, pickler):
+    def _array_reducers(self, native, pickler, transports):
         fold_arrays = self.fold_arrays
         bind_originals = self.bind_originals
         owner = ref(pickler)
@@ -2475,19 +3967,24 @@ class _WorkerSearchBatch:
         # Only a writable, detached fold temporary can use a private
         # mapping instead of eagerly copying that temporary in every task.
         mapping_disabled = getattr(native[np.ndarray], '_mmap_mode', _MISSING) is None
-        private_transports = {}
 
         def reduce_fold(payload):
+            if native[np.ndarray] is None:
+                # Supply the comparison and the shared worker alias through
+                # immutable bytes independently of an unfamiliar array hook.
+                value = payload.snapshot()
+                return _fold_from_bytes, (value.tobytes(), value.dtype.str, value.shape, value.flags.writeable)
             restore, args = payload.__reduce__()
             transport, writeable = args
-            if fold_arrays is not None and (writeable or mapping_disabled):
-                private_transports[id(transport)] = transport
+            if fold_arrays is not None:
+                transports[id(transport)] = (transport, writeable or mapping_disabled)
             return restore, args
 
         def reduce_array(value):
             if fold_arrays is None:
                 return native[type(value)](value)
-            if private_transports.get(id(value)) is value:
+            entry = transports.get(id(value))
+            if entry is not None and entry[1]:
                 if mapping_disabled:
                     # A finite size threshold can otherwise select joblib's
                     # temporary memmap loader even with mmap_mode=None.
@@ -2548,13 +4045,28 @@ class _WorkerSearchBatch:
             # A backend can save or wrap these reducers in a replacement table.
             nonlocal fold_arrays
             fold_arrays = None
-            private_transports.clear()
+            transports.clear()
 
         return {np.ndarray: reduce_array, np.memmap: reduce_array, _FoldNdarrayPayload: reduce_fold}, release
 
-    def encode(self, protocol, forking=False):
+    def encode(self, protocol, forking=False, *, check_late_inputs=False):
         # The feeder supplies its protocol. Reuse the queue's exact reducers,
         # including joblib's memmapping policy and its temporary-file manager.
+        native_arrays = None
+        if self.fold_arrays:
+            # Submission and serialization can run on different threads. A
+            # batch admitted on the stock path must still have its qualified
+            # array reducers here, even when only a scorer carries the folds.
+            policy, reducers = _fold_serializer(self.backend, dispatch=True)
+            if policy not in ('native', 'forward') or forking:
+                raise PicklingError(_PANDAS_SELECTOR_TRANSPORT if self.fold_arrays.selector_buffers
+                                    else _UNVERIFIED_FOLD_QUEUE)
+            from joblib._memmapping_reducer import ArrayMemmapForwardReducer
+
+            native_arrays = {kind: reducers.get(kind) for kind in (np.ndarray, np.memmap)}
+            for kind, reducer in native_arrays.items():
+                if type(reducer) is not ArrayMemmapForwardReducer:
+                    native_arrays[kind] = None
         if forking:
             from multiprocessing.reduction import ForkingPickler
 
@@ -2564,14 +4076,16 @@ class _WorkerSearchBatch:
             from joblib.pool import CustomizablePickler
 
             base = CustomizablePickler
-            pool = getattr(self.backend, '_pool', None)
-            reducers = getattr(getattr(pool, '_inqueue', None), '_reducers', None)
+            if not self.fold_arrays:
+                pool = getattr(self.backend, '_pool', None)
+                reducers = getattr(getattr(pool, '_inqueue', None), '_reducers', None)
         else:
             from joblib.externals.loky.backend.reduction import get_loky_pickler
 
             base = get_loky_pickler()
-            workers = getattr(self.backend, '_workers', None) if isinstance(self.backend, LokyBackend) else None
-            reducers = getattr(getattr(workers, '_call_queue', None), '_reducers', None)
+            if not self.fold_arrays:
+                workers = getattr(self.backend, '_workers', None) if isinstance(self.backend, LokyBackend) else None
+                reducers = getattr(getattr(workers, '_call_queue', None), '_reducers', None)
         stream = BytesIO()
         # Joblib can reduce an owning array to a large immutable pickle blob.
         # Hand those bytes to the original queue once instead of copying them
@@ -2580,26 +4094,23 @@ class _WorkerSearchBatch:
                           or self.fold_arrays and isinstance(self.backend, LokyBackend))
         separate_values = separate_bytes or self.data is not None
         native_state = self.replacements is None
-        adapted = separate_values or not native_state or self.deferred_replacements is not None
-        cls = _worker_pickler_type(base) if adapted else base
-        native_arrays = None
-        if self.fold_arrays and reducers is not None and _native_fold_serializer(self.backend):
-            # Joblib copies the queue template into each new pickler. Its
-            # constructor or a later saving hook can change the template.
-            native_arrays = {kind: reducers[kind] for kind in (np.ndarray, np.memmap)}
-        elif self.fold_arrays and self.fold_arrays.selector_buffers:
-            raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
+        adapted = separate_values or not native_state or self.deferred_replacements is not None or check_late_inputs
+        cls = (_worker_pickler_type(base, loky=not forking and not isinstance(self.backend, MultiprocessingBackend))
+               if adapted else base)
         pickler = cls(stream, protocol) if forking else cls(stream, reducers=reducers, protocol=protocol)
         release = None
         array_policy = None
         state = None
         try:
             if native_arrays is not None:
-                array_reducers, release = self._array_reducers(native_arrays, pickler)
-                array_policy = _WorkerArrayPolicy(native_arrays, array_reducers, self.fold_arrays)
+                transports = {}
+                array_reducers, release = self._array_reducers(native_arrays, pickler, transports)
+                array_policy = _WorkerArrayPolicy(native_arrays, array_reducers, self.fold_arrays, transports)
             if not adapted:
                 if self.fold_arrays and self.fold_arrays.selector_buffers:
                     raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
+                if self.fold_arrays:
+                    raise PicklingError(_UNVERIFIED_FOLD_QUEUE)
                 pickler.dump(self.batch)
                 return loads, (stream.getvalue(),)
 
@@ -2611,7 +4122,23 @@ class _WorkerSearchBatch:
                 state.separate_bytes = separate_bytes
                 state.positions = {}
             vars(pickler)['_dwd_state'] = state
-            pickler._dwd_local_id = state.external_id if native_state else state.fold_id
+            local_id = state.external_id if native_state else state.fold_id
+            if check_late_inputs:
+                # Observe the actual primary serialization, including fold
+                # records or their aliases reached only through the scorer.
+                def checked_id(value):
+                    if isinstance(value, np.ndarray):
+                        try:
+                            _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                        except ValueError:
+                            raise _LateMappedInput from None
+                        if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
+                            raise _LateMappedInput
+                    return local_id(value)
+
+                pickler._dwd_local_id = checked_id
+            else:
+                pickler._dwd_local_id = local_id
             pickler.dump(self.batch)
             # An ordinary unpickler consumes the first stream. A later dump or
             # a backend retry cannot certify bytes it wrote by another route.
@@ -2642,6 +4169,34 @@ class _WorkerSearchBatch:
                     state.graph.scopes.clear()
                     state.graph.views.clear()
                     state.graph.open_views.clear()
+
+
+_LATE_PROCESS_INPUTS = ('The executor selected process workers after serial fold preparation. '
+                        'Use owning features, targets, fit parameters and fold indices, including '
+                        'references retained by splitters or scorers, or a shared-memory backend.')
+
+
+class _LateMappedInput(Exception):
+    pass
+
+
+def _reject_late_job():
+    raise ValueError(_LATE_PROCESS_INPUTS)
+
+
+class _LateProcessBatch(_WorkerSearchBatch):
+    """Only a batch actually submitted after serial preparation needs this check."""
+
+    def __reduce_ex__(self, protocol):
+        if _fold_serializer(self.backend, dispatch=True)[0] not in ('native', 'forward'):
+            raise PicklingError(_LATE_PROCESS_INPUTS)
+        try:
+            reduction = self.encode(protocol, check_late_inputs=True)
+        except _LateMappedInput:
+            # Deliver an ordinary job error outside sklearn's scoring policy.
+            # No part of the rejected batch is sent to a worker.
+            reduction = _as_is, (_reject_late_job,)
+        return _PreparedBatch, (self.result_token, *reduction)
 
 
 class _ExternalSerialization:
@@ -2718,7 +4273,41 @@ def _count_container_writes(serialized, observations):
     return points
 
 
-def _load_worker_items(serialized, bindings, id_prefix, changed=(), observations=None):
+def _search_uses_separate_fold(search, separate, checked_field):
+    # A saving hook can replace the active array policy after the search was
+    # written. Check its actual restored public and checked fold references.
+    # Detached task arguments alone do not expose an alias through the search.
+    fields = vars(search)
+    pending = [fields.get('cv'), fields.get(checked_field)]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        key = id(item)
+        if key in separate:
+            return True
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(item, list):
+            pending.extend(list.__iter__(item))
+        elif isinstance(item, tuple):
+            pending.extend(tuple.__iter__(item))
+        elif isinstance(item, deque):
+            pending.extend(deque.__iter__(item))
+        elif _stored_cv(item):
+            pending.extend(vars(item).values())
+        elif type(item) is dict:
+            pending.extend(item.values())
+        elif type(item) in (np.ndarray, np.memmap):
+            if item.dtype.hasobject:
+                pending.extend(item.flat)
+        elif item is not None and type(item) not in (int, float, bool, str, bytes):
+            # An opaque record can reveal a stored index through its own code.
+            return True
+    return False
+
+
+def _load_worker_items(serialized, bindings, id_prefix, changed=(), observations=None, fold_checks=()):
     writes = _count_container_writes(serialized, observations) if observations else {}
     reader = Unpickler(BytesIO(serialized))
 
@@ -2735,7 +4324,22 @@ def _load_worker_items(serialized, bindings, id_prefix, changed=(), observations
         raise UnpicklingError('Custom persistent IDs require a matching backend unpickler.')
 
     reader.persistent_load = persistent_load
-    return reader.load()
+    batch = reader.load()
+    if fold_checks:
+        memo = reader.memo.copy()
+        separate = set()
+        search, checks, checked_field = fold_checks
+        for index, aliases, shape, dtype, data in checks:
+            value = memo.get(index)
+            if (type(value) not in (np.ndarray, np.memmap) or value.shape != shape
+                    or value.dtype.str != dtype or value.tobytes() != data):
+                return _reject_fold_job
+            if aliases is not None:
+                source, prepared = aliases
+                separate.update(id(memo[other]) for other in prepared if memo[source] is not memo[other])
+        if separate and _search_uses_separate_fold(memo[search], separate, checked_field):
+            return _reject_fold_job
+    return batch
 
 
 class _WorkerBatchItem:
@@ -2744,18 +4348,22 @@ class _WorkerBatchItem:
         self.index = index
 
     def __call__(self, *visible_args, **visible_kwargs):
-        function, args, kwargs, positions = self.items[self.index]
+        if type(self.items) is not _PreparedItems:
+            raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+        function, args, kwargs, positions = self.items.items[self.index]
         args = list(args)
         for position in positions:
             args[position] = visible_args[position]
-        return function(*args, **kwargs, **visible_kwargs)
+        result = function(*args, **kwargs, **visible_kwargs)
+        return _PreparedResult(self.items.token, self.index, result)
 
 
-def _prepare_external_batch(batch, backend, search, replacements):
+def _prepare_external_batch(batch, backend, search, replacements, result_token):
     _register_external_marker()
     data = {}
     packed = []
     items = _WorkerSearchBatch(packed, backend, search, replacements, data)
+    items.result_token = result_token
     visible = []
     for index, (function, args, kwargs) in enumerate(batch.items):
         # External backends can substitute X/y and any direct array argument
@@ -2776,26 +4384,101 @@ def _prepare_external_batch(batch, backend, search, replacements):
     batch.items = visible
 
 
+def _checked_cv_source(code):
+    # Compare the native "cv = cv or ..." selection to this
+    # interpreter's two supported forms, ignoring the private slot names.
+    if code.co_argcount < 2:
+        return None
+    cv_arg = code.co_varnames[1]
+    checked = None
+
+    def from_search(cv):
+        cv = cv or checked.splitter
+        return bool(cv)
+
+    def from_cell(cv):
+        cv = cv or checked
+        return bool(cv)
+
+    def selection(body):
+        ops = iter(get_instructions(body))
+        for op in ops:
+            if op.opname == 'RESUME':
+                break
+        result = []
+        for op in ops:
+            if not result and op.opname == 'NOP':
+                continue
+            result.append(op)
+            if op.opname.startswith('STORE_FAST'):
+                break
+        return result
+
+    actual = selection(code)
+    if not actual or actual[-1].argval != cv_arg:
+        return None
+    for field, example in ((True, from_search), (False, from_cell)):
+        expected = selection(example.__code__)
+        if len(actual) != len(expected):
+            continue
+        # Check the short-circuit target and stack operations, including
+        # the assignment destination. Only a source cell/field may vary.
+        for op, ref_op in zip(actual, expected):
+            if op.opname != ref_op.opname:
+                break
+            if 'JUMP' in op.opname:
+                if op.argval != actual[-1].offset or ref_op.argval != expected[-1].offset:
+                    break
+            elif ref_op.argval == 'cv' and ref_op.opname.startswith(('LOAD_FAST', 'STORE_FAST')):
+                if op.argval != cv_arg:
+                    break
+            elif op.opname not in ('LOAD_DEREF', 'LOAD_ATTR') and op.argval != ref_op.argval:
+                break
+        else:
+            source, = (op.argval for op in actual if op.opname == 'LOAD_DEREF')
+            if source not in code.co_freevars:
+                return None
+            if field:
+                attribute, = (op.argval for op in actual if op.opname == 'LOAD_ATTR')
+                return source, attribute
+            return source, None
+    return None
+
+
 @lru_cache(maxsize=4)
 def _fit_with_local_evaluator(fit_code):
     # A descriptor can execute user code on every lookup or assignment. Leave
     # sklearn's method dispatch intact and adapt its local evaluator instead.
     # Only the nested function constant changes in this private copy of fit.
-    evaluators = [item for item in fit_code.co_consts
-                  if type(item) is CodeType and item.co_name == 'evaluate_candidates']
+    evaluators = []
+    for item in fit_code.co_consts:
+        if (type(item) is CodeType and item.co_argcount in (3, 4) and not item.co_kwonlyargcount
+                and not item.co_posonlyargcount and not item.co_flags & (CO_VARARGS | CO_VARKEYWORDS)):
+            checked_source = _checked_cv_source(item)
+            if checked_source is not None:
+                evaluators.append((item, checked_source))
     if len(evaluators) != 1:
-        raise RuntimeError('Unrecognized sklearn candidate evaluator for process-fold preparation.')
-    native, = evaluators
+        return None
+    (native, checked_source), = evaluators
     params = native.co_varnames[:native.co_argcount]
-    if (params not in (('candidate_params', 'cv', 'more_results'),
-                       ('candidate_params', 'cv', 'more_results', 'callback_ctx'))
-            or native.co_kwonlyargcount or native.co_posonlyargcount
-            or native.co_flags & (CO_VARARGS | CO_VARKEYWORDS)):
-        raise RuntimeError('Unrecognized sklearn candidate arguments for process-fold preparation.')
+    # The supported evaluators pass these keywords to the fold job. Locate
+    # its code independently of the function sklearn chooses to run there.
+    task_codes = (native, *(item for item in native.co_consts if type(item) is CodeType))
+
+    def binds_fold(code):
+        names = {name for item in code.co_consts for name in (item if type(item) is tuple else (item,))
+                 if type(name) is str}
+        return {'train', 'test', 'parameters', 'split_progress', 'candidate_progress'} <= names
+
+    tasks = [code for code in task_codes if binds_fold(code)]
+    if len(tasks) != 1:
+        return None
     # Let Python bind the original defaults and capture the original cells in
-    # exactly their native order. The generated names all come from sklearn.
-    arguments = ', '.join(params)
-    captures = ', '.join(native.co_freevars)
+    # exactly their native order.
+    arguments = ', '.join(f'argument_{i}' for i in range(len(params)))
+    # Use positional slots so a private rename need not keep the cells in
+    # alphabetic order. Python constructs both closures in the same order.
+    captures = ', '.join(f'cell_{i:04d}' for i in range(len(native.co_freevars)))
     adapter = compile(
         f'def bind({captures}):\n'
         f'    def evaluate_candidates({arguments}):\n'
@@ -2803,24 +4486,121 @@ def _fit_with_local_evaluator(fit_code):
         '<dwd candidate evaluator>', 'exec')
     bind, = (item for item in adapter.co_consts if type(item) is CodeType)
     wrapper, = (item for item in bind.co_consts if type(item) is CodeType)
-    if wrapper.co_freevars != native.co_freevars:
-        raise RuntimeError('Incompatible sklearn candidate closure for process-fold preparation.')
-    wrapper = wrapper.replace(co_qualname=native.co_qualname)
+    wrapper = wrapper.replace(co_qualname=native.co_qualname, co_freevars=native.co_freevars,
+                              co_varnames=params + wrapper.co_varnames[len(params):])
     constants = tuple(wrapper if item is native else item for item in fit_code.co_consts)
-    return fit_code.replace(co_consts=constants), native
+    return fit_code.replace(co_consts=constants), native, tasks[0], checked_source
 
 
-def _fit_process_search(search, X, y, fit_params, stock_fit, *, defer_frame=False):
+def _search_global(code, namespace, name, public):
+    # Read only bindings actually referenced in the relevant code. A dormant
+    # compatibility alias elsewhere in the module cannot identify a call.
+    bindings = [key for key in code.co_names if callable(namespace.get(key))
+                and (key == name or namespace[key] is public)]
+    return bindings[0] if len(bindings) == 1 else None
+
+
+@lru_cache(maxsize=4)
+def _local_fold_task(evaluate, task, factory):
+    # Give only the fold job's factory a private binding. A second use of
+    # this name in the same code could be an unrelated task or attribute.
+    uses = [op.opname for op in get_instructions(task) if op.opcode in hasname and op.argval == factory]
+    if uses != ['LOAD_GLOBAL'] or '_dwd_delay_fold' in task.co_names:
+        return None
+    local = task.replace(co_names=tuple('_dwd_delay_fold' if name == factory else name for name in task.co_names))
+    if evaluate is task:
+        return local
+    return evaluate.replace(co_consts=tuple(local if item is task else item for item in evaluate.co_consts))
+
+
+def _verified_worker_results(results, count, protected):
+    if type(results) not in (list, tuple) or count != len(results):
+        raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+    verified = list(results)
+    for start, size, token in protected:
+        for i in range(size):
+            result = results[start + i]
+            if type(result) is not _PreparedResult or result.token != token or result.index != i:
+                raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+            verified[start + i] = result.value
+    return verified
+
+
+def _intercept_batches(parallel, protocol, handle):
+    name, batch_name, _ = protocol
+    native = getattr(parallel, name)
+
+    def dispatch(*args, **kwargs):
+        if args:
+            def forward(batch):
+                return native(batch, *args[1:], **kwargs)
+            return handle(args[0], forward)
+        if batch_name not in kwargs:
+            raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+
+        def forward(batch):
+            # kwargs belongs to this invocation. Keep the sender's declared
+            # keyword, its position, and every other supplied option.
+            kwargs[batch_name] = batch
+            return native(**kwargs)
+
+        return handle(kwargs[batch_name], forward)
+
+    setattr(parallel, name, dispatch)
+
+
+def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False):
+    # Joblib can recompute its worker count after the splitter finishes.
+    # Its serial loop never submits a batch; leave those actual inputs alone.
+    saved = vars(parallel).get(protocol[0], _MISSING)
+    protected = []
+    count = 0
+
+    def dispatch(batch, forward):
+        nonlocal count
+        if shared:
+            raise ValueError('Shared fold snapshots require a serial executor throughout candidate evaluation.')
+        backend = parallel._backend
+        if getattr(backend, 'supports_sharedmem', False):
+            count += len(batch)
+            return forward(batch)
+        if type(batch) is not BatchedCalls or not _joblib_fold_protocol_available(backend):
+            raise ValueError(_LATE_PROCESS_INPUTS)
+        policy, _ = _fold_serializer(backend, dispatch=True)
+        if policy not in ('native', 'forward'):
+            raise ValueError(_LATE_PROCESS_INPUTS)
+        worker = _LateProcessBatch(batch, backend, search, None)
+        worker.result_token = urandom(16)
+        protected.append((count, len(batch), worker.result_token))
+        count += len(batch)
+        if policy == 'forward':
+            return _dispatch_native_batch(parallel, forward, worker)
+        return forward(worker)
+
+    _intercept_batches(parallel, protocol, dispatch)
+    try:
+        results = run()
+        return _verified_worker_results(results, count, protected) if protected else results
+    finally:
+        _restore_search_method(parallel, protocol[0], saved)
+
+
+def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer_frame=False,
+                        dynamic_jobs=False, has_callbacks=False, shared=None):
     # BaseSearchCV calls _run_search with an evaluator accepting a cv override.
     # Keep both constructor parameters on the real search at every callback.
     input_cv = _MISSING
-    fit_code, native_code = _fit_with_local_evaluator(stock_fit.__code__)
+    fit_code, native_code, fold_code, normalizer, factory, executor_factory, checked_source = evaluator
+    checked_slot, checked_field = checked_source
     namespace = stock_fit.__globals__
     saved_getstate = _MISSING
     native_getstate = _MISSING
     active_splits = None
     saved_dispatch = None
+    dispatched_tasks = 0
+    protected_batches = []
     bind_originals = False
+    created_executor = _MISSING
 
     def fold_replacements(splits):
         cv = search.cv
@@ -2828,9 +4608,9 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, *, defer_frame=Fals
         if splits is not None and splits.cv is not _MISSING and splits.rows is not None:
             if splits.make_checked is not None:
                 make_replacements[id(splits.checked)] = splits.make_checked
-            if splits.needs_worker_cv(cv):
-                make_replacements[id(cv)] = _WorkerCVFactory(splits)
-        elif isinstance(cv, Iterator):
+            if splits.needs_worker_cv(splits.cv):
+                make_replacements[id(splits.cv)] = _WorkerCVFactory(splits)
+        if isinstance(cv, Iterator) and id(cv) not in make_replacements:
             make_replacements[id(cv)] = tuple
         return make_replacements
 
@@ -2856,75 +4636,260 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, *, defer_frame=Fals
                        and (not bind_originals or _custom_search_reducer(parallel._backend, type(search))))
         deferred = (native_getstate is _MISSING and not batch_state and active_splits is not None
                     and (active_splits.fold_arrays or isinstance(search.cv, Iterator))
-                    and _native_fold_serializer(parallel._backend))
+                    and _fold_serializer(parallel._backend)[0] in ('native', 'forward'))
         if saved_dispatch is None and (batch_state or deferred or (active_splits is not None and active_splits.fold_arrays)):
             # Only this evaluation's Parallel instance sees the envelope.
             # The search and its pickle descriptors remain native at callbacks.
-            native_dispatch = parallel._dispatch
-            saved = vars(parallel).get('_dispatch', _MISSING)
+            protocol = _joblib_dispatch_protocol(type(parallel))
+            if protocol is None:
+                raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+            saved = vars(parallel).get(protocol[0], _MISSING)
 
-            def dispatch(batch):
+            def dispatch(batch, forward):
+                nonlocal dispatched_tasks
+                if type(batch) is not BatchedCalls:
+                    raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+                start = dispatched_tasks
+                size = len(batch)
+                dispatched_tasks += size
                 splits = active_splits
                 backend = parallel._backend
+
+                def register_results():
+                    token = urandom(16)
+                    protected_batches.append((start, size, token))
+                    return token
 
                 def replacements():
                     return fold_replacements(splits)
 
-                native_backend = _native_fold_serializer(backend)
-                if splits is not None and splits.fold_arrays.selector_buffers and not native_backend:
+                policy, _ = _fold_serializer(backend, dispatch=True)
+                native_backend = policy in ('native', 'forward')
+                if splits is not None and splits.fold_arrays.selector_buffers and policy != 'native':
                     raise PicklingError(_PANDAS_SELECTOR_TRANSPORT)
+                # An unfamiliar process frontend can delegate to the real
+                # loky pool without inheriting its backend class. Its class
+                # cannot certify scorer captures on a standard search. An
+                # explicit custom search reduction still owns its opaque state
+                # on the external backend's existing task-serialization path.
+                if splits is not None and splits.fold_arrays and (
+                        policy == 'unknown' or policy == 'external' and bind_originals):
+                    raise PicklingError(_UNVERIFIED_FOLD_QUEUE)
                 arrays = splits.fold_arrays if splits is not None and native_backend else None
                 if arrays or ((batch_state or deferred) and native_backend):
                     batch = _WorkerSearchBatch(batch, backend, search, replacements if batch_state else None)
+                    batch.result_token = register_results()
                     batch.fold_arrays = arrays
                     batch.bind_originals = bind_originals
                     if deferred:
                         batch.deferred_replacements = replacements if prepare_state else dict
+                    elif arrays and not batch_state:
+                        # A late-selected native transport still needs to bind
+                        # the scorer's captured arrays in the primary stream.
+                        batch.deferred_replacements = dict
+                    if policy == 'forward':
+                        return _dispatch_native_batch(parallel, forward, batch)
                 elif batch_state or deferred:
                     queue = _joblib_queue(backend)
-                    if type(batch) is BatchedCalls and queue is not None and queue[1] is not None:
+                    if queue is not None and queue[1] is not None:
                         worker = _WorkerSearchBatch(batch, backend, search, replacements)
-                        return _dispatch_native_batch(parallel, native_dispatch, worker)
-                    _prepare_external_batch(batch, backend, search, replacements)
-                return native_dispatch(batch)
+                        worker.result_token = register_results()
+                        return _dispatch_native_batch(parallel, forward, worker)
+                    _prepare_external_batch(batch, backend, search, replacements, register_results())
+                return forward(batch)
 
-            parallel._dispatch = dispatch
-            saved_dispatch = (parallel, saved)
+            _intercept_batches(parallel, protocol, dispatch)
+            saved_dispatch = parallel, protocol[0], saved
         if prepare_state and not (batch_state or deferred) and native_getstate is _MISSING:
             saved_getstate = _stored_search_method(search, '__getstate__')
             native_getstate = search.__getstate__
             search.__getstate__ = worker_state
 
     def evaluate(cells, candidate_params, cv, *options):
-        nonlocal active_splits, native_getstate, saved_dispatch
-        evaluate_candidates = FunctionType(native_code, namespace, closure=cells)
+        nonlocal active_splits, native_getstate, saved_dispatch, dispatched_tasks
         # Read the actual executor and checked splitter from sklearn's closure.
         fit_cells = dict(zip(native_code.co_freevars, cells, strict=True))
-        parallel = fit_cells['parallel'].cell_contents
-        process = _uses_worker_processes(parallel)
+        executor_slots = [name for name, cell in fit_cells.items() if cell.cell_contents is created_executor]
+        if (len(executor_slots) != 1 or created_executor is _MISSING
+                or checked_field is not None and fit_cells[checked_slot].cell_contents is not search):
+            raise ValueError('Cannot identify the search executor or checked folds. Use a shared-memory backend.')
+        executor_slot, = executor_slots
+        parallel = created_executor
+        # sklearn may create the executor via a factory or replace it after
+        # setup. Check the live protocol before reading or adapting its tasks.
+        backend = getattr_static(parallel, '_backend', None)
+        dispatch_protocol = _joblib_dispatch_protocol(type(parallel))
+        known_executor = (dispatch_protocol is not None and hasattr(parallel, 'n_jobs')
+                          and callable(getattr(backend, 'effective_n_jobs', None)))
+        if shared is not None:
+            context = options[-1] if native_code.co_argcount == 4 else _MISSING
+            root = getattr_static(search, '_callback_fit_ctx', _MISSING)
+            setup = getattr_static(search, '_skl_callbacks_to_teardown', _MISSING)
+            quiet = (native_code.co_argcount == 3 and getattr_static(GridSearchCV, 'set_callbacks', _MISSING) is _MISSING
+                     or type(setup) is list and not setup and shared.quiet_context(context, root)
+                     and getattr_static(root, 'parent', _MISSING) is None)
+            if not quiet:
+                shared.info['reason'] = 'callbacks_or_metadata'
+            elif not known_executor or dispatch_protocol[0] != '_dispatch' or dispatch_protocol[2]:
+                # Extended or unfamiliar submission methods use public fold
+                # inputs. The ordinary execution and transport checks follow.
+                shared.info['reason'] = 'unrecognized_executor'
+            elif fold_code is None or not shared.match_dispatch(fit_code, bindings):
+                shared.info['reason'] = 'unrecognized_fold_task'
+            else:
+                if backend.effective_n_jobs(parallel.n_jobs) != 1:
+                    raise ValueError('Shared fold snapshots require a serial executor. Use an ordinary search '
+                                     'or configure the backend to run this search with one effective job.')
 
-        if defer_frame:
-            # Snapshot at the first task of this evaluation, after the splitter
-            # sees the caller's frame. The parent also refits on that frame.
-            prepared = _MISSING
+                def delay_fold(function):
+                    # Inspect the concrete clone, inputs and callback context
+                    # when sklearn's configured callable actually executes.
+                    execute = partial(shared.fit_fold, function, context)
+                    return namespace[factory](execute)
 
-            def delayed(function):
-                task = namespace['delayed'](function)
-                # A frame that needs no copy can use the native task directly
-                # after the first binding. Keep the evaluator's globals out of
-                # this closure so a prepared frame is released with the call.
-                if function is not namespace['_fit_and_score'] or prepared is X:
-                    return task
+                native = FunctionType(fold_code, dict(namespace, _dwd_delay_fold=delay_fold), closure=cells)
+                return _guard_serial_dispatch(parallel, dispatch_protocol, search,
+                                              lambda: native(candidate_params, cv, *options), shared=True)
+            has_observers = not quiet
+        else:
+            has_observers = has_callbacks
+        shared_memory = not known_executor and _entered_shared_executor(parallel)
+        process = _uses_worker_processes(parallel) if known_executor else None
+        if shared_memory:
+            process = False
+        if process:
+            # Setup, backend selection or an executor factory can schedule
+            # processes after the validated fit began with serial inputs.
+            inputs = (y, *fit_params.values()) if defer_frame else (X, y, *fit_params.values())
+            for value in inputs:
+                _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
+                    raise ValueError('The selected worker processes need owning NumPy features, targets '
+                                     'and fit parameters. Supply those arrays or use a shared-memory backend.')
+        if process is None or process and not _joblib_fold_protocol_available(backend):
+            # Native evaluation needs no worker adapter when the original
+            # inputs and the actual splits are already safe for processes.
+            # Never infer the entered executor's backend from a new context.
+            guidance = ('This search executor cannot prepare worker inputs safely. '
+                        'Use the stock joblib executor or fit serially with n_jobs=1.')
+            run = getattr_static(search, '_run_search', None)
+            if (has_observers or dynamic_jobs or cv is not None or not _standard_run_search(run)
+                    or not _standard_search_reduction(search)):
+                raise ValueError(guidance)
+            checked = (fit_cells[checked_slot].cell_contents if checked_field is None
+                       else getattr_static(search, checked_field, _MISSING))
 
-                def bind(estimator, X, *args, **kwargs):
-                    nonlocal prepared
+            def check_originals(rows=None):
+                if (checked is _MISSING or getattr_static(search, 'cv', _MISSING) is not input_cv
+                        or (checked_field is not None
+                            and getattr_static(search, checked_field, _MISSING) is not checked)):
+                    raise ValueError(guidance)
+                for splitter in ((input_cv,) if input_cv is checked else (input_cv, checked)):
+                    _check_unadapted_folds(splitter, _UNVERIFIED_EXECUTOR, search, backend=backend)
+                if rows is not None:
+                    _check_unadapted_folds(rows, _UNVERIFIED_EXECUTOR, search)
+                if defer_frame and _parallel_search_features(X, _UNVERIFIED_EXECUTOR) is not X:
+                    raise ValueError(guidance)
+                for value in (X, y, *fit_params.values()):
+                    _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                    if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
+                        raise ValueError(guidance)
+
+            check_originals()
+            evaluate_candidates = FunctionType(native_code, namespace, closure=cells)
+            return evaluate_candidates(candidate_params, _SelectedSplits(checked, check_state=check_originals),
+                                       *options)
+        prepared = _MISSING
+        check_rows = False
+        task_token = object()
+        unverifiable = ('Cannot verify how this search binds the worker features or fold indices. '
+                        'Use owning inputs and a standard splitter, or a shared-memory backend.')
+
+        def checked_tasks(tasks):
+            nonlocal prepared
+            for item in tasks:
+                if type(item) is tuple and len(item) == 4 and item[0] is task_token:
+                    _, packet, features, rows = item
+                    # Check the actual job as the executor consumes it. Keep
+                    # sklearn's configured callable and original packet intact.
+                    if (type(packet) is not tuple or len(packet) != 3 or type(packet[1]) is not tuple
+                            or len(packet[1]) < 2 or packet[1][1] is not features or type(packet[2]) is not dict
+                            or any(packet[2].get(key, _MISSING) is not row
+                                   for key, row in zip(('train', 'test'), rows))):
+                        raise ValueError(unverifiable)
+                    yield packet
+                    continue
+                # A different task factory can bypass the binding above it
+                # even when its expression also refers to the ordinary one.
+                # Only unchanged inputs can go through an unobserved binder.
+                if defer_frame and prepared is _MISSING:
+                    prepared = _parallel_search_features(X, parallel, process=process)
+                if check_rows or defer_frame and prepared is not X:
+                    raise ValueError(unverifiable)
+                yield item
+
+        if process:
+            dispatched_tasks = 0
+            protected_batches.clear()
+
+        def checked_parallel(tasks):
+            if defer_frame or check_rows:
+                tasks = checked_tasks(tasks)
+            if shared_memory:
+                # The splitter or a callback may have changed the entered
+                # executor after evaluation began. Verify it at the call.
+                if not _entered_shared_executor(parallel):
+                    raise ValueError(_LATE_PROCESS_INPUTS)
+                return parallel(tasks)
+            if not process:
+                return _guard_serial_dispatch(parallel, dispatch_protocol, search, lambda: parallel(tasks))
+            results = parallel(tasks)
+            if saved_dispatch is None:
+                return results
+            # A dispatcher can submit different jobs even after receiving a
+            # protected batch of the same length. Verify the restored results.
+            return _verified_worker_results(results, dispatched_tasks, protected_batches)
+
+        cells = tuple(CellType(checked_parallel) if name == executor_slot else cell
+                      for name, cell in zip(native_code.co_freevars, cells, strict=True))
+
+        pd = modules.get('pandas')
+
+        def check_array(array, parents=()):
+            _reject_mapped_objects(array, parallel)
+            if _needs_process_snapshot(array, parallel):
+                raise ValueError(_UNKNOWN_FOLD_STORAGE)
+
+        def delayed(function):
+            task = namespace[factory](function)
+
+            def bind(estimator, features, *args, **kwargs):
+                nonlocal prepared
+                if check_rows:
+                    for key in ('train', 'test'):
+                        if key not in kwargs:
+                            raise ValueError(_UNKNOWN_FOLD_STORAGE)
+                        row = kwargs[key]
+                        if pd is not None and type(row) in (pd.Index, pd.Series):
+                            _inspect_pandas_selector(row, pd, parallel, bind=check_array)
+                        else:
+                            check_array(row)
+                if defer_frame:
+                    if features is not X:
+                        raise ValueError(unverifiable)
                     if prepared is _MISSING:
-                        prepared = _parallel_search_features(X, parallel, process=process)
-                    return task(estimator, prepared, *args, **kwargs)
+                        prepared = _parallel_search_features(features, parallel, process=process)
+                    features = prepared
+                rows = (kwargs['train'], kwargs['test']) if check_rows else ()
+                return task_token, task(estimator, features, *args, **kwargs), features, rows
 
-                return bind
+            return bind
 
-            evaluate_candidates = FunctionType(native_code, dict(namespace, delayed=delayed), closure=cells)
+        def evaluate_candidates(candidate_params, cv, *options):
+            code, globals_ = native_code, namespace
+            if fold_code is not None and (defer_frame or check_rows):
+                code, globals_ = fold_code, dict(namespace, _dwd_delay_fold=delayed)
+            return FunctionType(code, globals_, closure=cells)(candidate_params, cv, *options)
 
         if not process:
             return evaluate_candidates(candidate_params, cv, *options)
@@ -2934,51 +4899,127 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, *, defer_frame=Fals
         override = cv if cv else None
         # sklearn 1.6/1.7 keep the already-checked splitter local to fit.
         # Newer versions make it available directly on the search.
-        if 'cv_orig' in fit_cells:
-            checked = fit_cells['cv_orig'].cell_contents
-        else:
-            checked = search._checked_cv_orig
+        checked = fit_cells[checked_slot].cell_contents if checked_field is None else getattr(search, checked_field)
         # A setup callback may have changed the public cv since fit entry.
-        public_cv = search.cv
+        selected = checked if override is None else override
+        custom_split = (type(selected) is not _GENERATED_CV['PredefinedSplit']
+                        and _needs_splitter_check(selected, selected=True) and not _stored_cv(selected))
+        public_cv = _live_search_cv(search, 'cv', _MISSING, custom_split)
+        if public_cv is _MISSING:
+            public_cv = search.cv
         _reject_mapped_objects(public_cv, parallel)
         native_checked = checked is input_cv or checked is public_cv
-        if (override is not None and override is not checked) or type(checked) is not _ITERABLE_CV:
+        # sklearn just normalized the real cv. Any new splitter it made for
+        # explicit folds can retain their storage, regardless of its class.
+        stored_checked = (_stored_cv(checked) or
+                          (checked is not input_cv and input_cv is not None and not isinstance(input_cv, Integral)))
+        if (override is not None and override is not checked) or not stored_checked:
             # An overriding splitter owns its generated indices. Separate
             # explicit folds can still travel with a serialized search.
-            checked_pairs = checked.cv if type(checked) is _ITERABLE_CV else ()
+            def stored(cv, checked_records=False):
+                if not checked_records and not _stored_cv(cv):
+                    return cv
+                field = _checked_fold_field(cv)
+                if field is None:
+                    _check_plain_splitter_state(cv, search=search)
+                    return ()
+                records = _checked_fold_records(cv, field)
+                _check_record_metadata(cv, records, parallel, search)
+                return records
+
+            checked_pairs = stored(checked, checked_records=True) if stored_checked else ()
             _reject_mapped_fold_contents(checked_pairs, parallel)
-            public = public_cv.cv if type(public_cv) is _ITERABLE_CV else public_cv
-            if _explicit_folds(public):
+            public = checked_pairs if public_cv is checked and stored_checked else stored(public_cv)
+            # sklearn already bound the selected splitter. An iterable
+            # delegate can also have a stateful split lookup.
+            if public is not checked and public is not override and _explicit_folds(public):
                 _reject_mapped_fold_contents(public, parallel, checked_pairs)
             if override is None or override is checked:
                 cv = None
-            elif override is public_cv and type(override) is _ITERABLE_CV:
+            elif override is public_cv and _stored_cv(override):
                 active_splits = cv = _ProcessSplits(override, parallel, public_cv, search,
-                                                    install_worker_state, native_checked=True)
-            elif type(override) is _ITERABLE_CV:
+                                                    install_worker_state, native_checked=True, checked_field=checked_field)
+            elif _stored_cv(override):
                 active_splits = cv = _ProcessSplits(override, parallel, search=search,
-                                                    install_worker_state=install_worker_state)
+                                                    install_worker_state=install_worker_state, checked_field=checked_field)
             else:
-                cv = override if defer_frame else _SelectedSplits(override)
+                cv = override
         else:
             active_splits = cv = _ProcessSplits(checked, parallel, public_cv, search,
-                                                install_worker_state, native_checked)
-        if defer_frame:
-            # Split counting can select this process executor, and collecting
-            # candidates can change the frame. Check at the call to split.
-            cv = _SelectedSplits(checked if cv is None else cv, parallel)
+                                                install_worker_state, native_checked, checked_field)
+        # check_cv and the override identify real splitters even if their
+        # methods are delegated. A normalized raw input is a record source.
+        unverified = {id(item): item for item in (checked, override)
+                      if _needs_splitter_check(item, selected=True) and not _stored_cv(item)}
+        if (public_cv is not input_cv and _needs_splitter_check(public_cv)
+                and not _stored_cv(public_cv)):
+            unverified[id(public_cv)] = public_cv
+        # An external splitter can create private indices only as sklearn
+        # binds each job. Check the actual rows before dispatch.
+        check_rows = active_splits is None and _needs_splitter_check(selected, selected=True)
+
+        def check_splitter_state(_rows):
+            nonlocal active_splits
+            # A splitter may edit a private feature column in the parent. If
+            # its real buffer also reaches a worker through the splitter, bind
+            # that array in the verified serializer, after the edit.
+            def bind_array(value):
+                nonlocal active_splits
+                if value.dtype.kind not in 'biufc' or value.dtype.metadata is not None:
+                    return False
+                if not _needs_process_snapshot(value, parallel):
+                    return True
+                if not defer_frame:
+                    return False
+                blocks = getattr(X._mgr, 'blocks', ())
+                if not any(type(block.values) in (np.ndarray, np.memmap)
+                           and np.may_share_memory(value, block.values, max_work=256) for block in blocks):
+                    return False
+                if active_splits is None:
+                    active_splits = _ProcessSplits(checked, parallel, search=search, checked_field=checked_field)
+                active_splits._bind_fold_ndarray(value, _snapshot_search_input(value))
+                return True
+
+            # The selected splitter can replace public/checked CV or edit their
+            # existing records. Inspect their current stored roots after the last
+            # yield. Skip only objects already handled by this evaluation.
+            prepared = set()
+            if active_splits is not None and active_splits.rows is not None:
+                prepared.add(id(active_splits.checked))
+                if _stored_cv(active_splits.cv) or _explicit_folds(active_splits.cv):
+                    prepared.add(id(active_splits.cv))
+                prepared.update(active_splits.fold_arrays)
+            retained = dict(unverified)
+            records = {}
+            may_change = custom_split or (active_splits is not None and active_splits.rows is None
+                                          and _stored_cv(selected))
+            live_public = _live_search_cv(search, 'cv', public_cv, may_change, active_splits)
+            live_checked = (None if checked_field is None else
+                            _live_search_cv(search, checked_field, checked, may_change, active_splits))
+            for item in (public_cv, checked, live_public, live_checked):
+                if id(item) in prepared or item is None:
+                    continue
+                if _needs_splitter_check(item) or _stored_cv(item):
+                    retained[id(item)] = item
+                elif not isinstance(item, Iterator) and _explicit_folds(item):
+                    records[id(item)] = item
+            _check_external_splitters(retained.values(), search, bind_array, records.values(), prepared,
+                                      backend=parallel._backend)
+            if active_splits is not None and active_splits.fold_arrays:
+                install_worker_state(parallel, prepare_state=False)
+
+        cv = _SelectedSplits(checked if cv is None else cv, parallel if defer_frame else None,
+                             check_splitter_state)
         # Reusable unused folds travel with the original search. Its
         # pickle hook may depend on the instance's identity or slots.
-        if active_splits is None and not isinstance(public_cv, Iterator):
-            return evaluate_candidates(candidate_params, cv, *options)
         try:
             if isinstance(public_cv, Iterator):
                 install_worker_state(parallel)
             return evaluate_candidates(candidate_params, cv, *options)
         finally:
             if saved_dispatch is not None:
-                executor, saved = saved_dispatch
-                _restore_search_method(executor, '_dispatch', saved)
+                executor, name, saved = saved_dispatch
+                _restore_search_method(executor, name, saved)
                 saved_dispatch = None
             if native_getstate is not _MISSING:
                 _restore_search_method(search, '__getstate__', saved_getstate)
@@ -2990,18 +5031,211 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, *, defer_frame=Fals
     def checked_cv(cv, *args, **kwargs):
         nonlocal input_cv
         input_cv = cv
-        jobs = search.n_jobs
+        jobs = 2 if dynamic_jobs else search.n_jobs
         _reject_mapped_objects(cv, jobs)
         if defer_frame and _uses_worker_processes(jobs):
             # After setup, reject mapped object pointers before a splitter
             # can inspect X. Numeric snapshots wait for the worker tasks.
             _parallel_search_features(X, jobs, check_only=True)
-        return namespace['check_cv'](cv, *args, **kwargs)
+        return namespace[normalizer](cv, *args, **kwargs)
 
-    bindings = dict(namespace, check_cv=checked_cv, _dwd_evaluate=evaluate)
+    def make_executor(*args, **kwargs):
+        nonlocal created_executor
+        created_executor = namespace[executor_factory](*args, **kwargs)
+        return created_executor
+
+    bindings = dict(namespace, _dwd_evaluate=evaluate)
+    bindings[normalizer] = checked_cv
+    bindings[executor_factory] = make_executor
     fit = FunctionType(fit_code, bindings, stock_fit.__name__, stock_fit.__defaults__, stock_fit.__closure__)
     fit.__kwdefaults__ = stock_fit.__kwdefaults__
-    return _fit_context(prefer_skip_nested_validation=False)(fit)(search, X, y, **fit_params)
+    return fit(search, X, y, **fit_params)
+
+
+@lru_cache(maxsize=4)
+def _validation_wrapper_matches(code, fit_slot, api_aliases=()):
+    # Compile the supported validation wrapper bodies on this interpreter.
+    # Reference logic adapted from scikit-learn (BSD-3-Clause, LICENSE.txt).
+    # The installed wrapper itself runs, including validation and callbacks.
+    fit, skip = ('a', 'b') if fit_slot == 0 else ('b', 'a')
+    for callbacks in (False, True):
+        callback_import = ('        from sklearn.callback._callback_support import callback_management_context\n'
+                           if callbacks else '')
+        context = (f'        with (\n'
+                   f'            config_context(\n'
+                   f'                skip_parameter_validation={skip} or global_skip_validation\n'
+                   f'            ),\n'
+                   f'            callback_management_context(estimator),\n'
+                   f'        ):\n' if callbacks else
+                   f'        with config_context(\n'
+                   f'            skip_parameter_validation={skip} or global_skip_validation\n'
+                   f'        ):\n')
+        source = (
+            'def outer(a, b):\n'
+            '    def wrapper(estimator, *args, **kwargs):\n'
+            + callback_import +
+            '        global_skip_validation = get_config()["skip_parameter_validation"]\n'
+            f'        partial_fit_and_fitted = {fit}.__name__ == "partial_fit" and _is_fitted(estimator)\n'
+            '        if not global_skip_validation and not partial_fit_and_fitted:\n'
+            '            estimator._validate_params()\n'
+            + context +
+            f'            return {fit}(estimator, *args, **kwargs)\n')
+        module = compile(source, '<sklearn validation wrapper>', 'exec', dont_inherit=True)
+        outer, = (item for item in module.co_consts if type(item) is CodeType)
+        sample, = (item for item in outer.co_consts if type(item) is CodeType)
+        if (code.co_code == sample.co_code and _wrapper_bindings_match(code, sample, callbacks, api_aliases)
+                and _same_wrapper_cleanup(code, sample)
+                and code.co_flags == sample.co_flags and code.co_argcount == sample.co_argcount
+                and code.co_posonlyargcount == sample.co_posonlyargcount
+                and code.co_kwonlyargcount == sample.co_kwonlyargcount
+                and code.co_nlocals == sample.co_nlocals and code.co_stacksize == sample.co_stacksize
+                and not code.co_cellvars):
+            return True
+    return False
+
+
+def _wrapper_bindings_match(code, sample, callbacks, api_aliases):
+    if len(code.co_names) != len(sample.co_names):
+        return False
+    # The partial_fit check is unreachable for this fit body. The installed
+    # wrapper owns parameter validation and callback management before/after
+    # its single delegation. The delegate sees the settings those hooks select.
+    renamed = {'_is_fitted', '_validate_params'}
+    constants = sample.co_consts
+    if callbacks:
+        renamed.add('callback_management_context')
+        callback = code.co_names[sample.co_names.index('callback_management_context')]
+        constants = tuple((callback,) if value == ('callback_management_context',) else value
+                          for value in constants)
+    for name, expected in zip(code.co_names, sample.co_names):
+        if expected == 'sklearn.callback._callback_support':
+            if not name.startswith('sklearn.'):
+                return False
+        elif expected not in renamed and name != expected and (name, expected) not in api_aliases:
+            return False
+    return code.co_consts == constants
+
+
+def _same_wrapper_cleanup(code, sample):
+    if code.co_exceptiontable == sample.co_exceptiontable:
+        return True
+    # Some CPython compilers omit one nonexecuting branch marker in each
+    # with-context's exception cleanup. Generate only those variants of the
+    # trusted reference; compare the installed table byte for byte.
+    from ._named_dispatch import encode_cleanup_table
+    entries = list(Bytecode(sample).exception_entries)
+    if encode_cleanup_table(entries) != sample.co_exceptiontable:
+        return False
+    ops = list(get_instructions(sample))
+    variants = [entries]
+    for block in zip(ops, ops[1:], ops[2:], ops[3:], ops[4:]):
+        if tuple(op.opname for op in block) != ('WITH_EXCEPT_START', 'TO_BOOL', 'POP_JUMP_IF_TRUE',
+                                                 'NOT_TAKEN', 'RERAISE'):
+            continue
+        marker, resume = (op.offset for op in block[-2:])
+        if resume != marker + 2:
+            return False
+        for table in tuple(variants):
+            for i, entry in enumerate(table):
+                if entry.start < marker and resume < entry.end:
+                    changed = [entry._replace(end=marker), entry._replace(start=resume)]
+                    variants.append(table[:i] + changed + table[i+1:])
+                    break
+                if entry.end == marker and i + 1 < len(table):
+                    right = table[i+1]
+                    if right.start == resume and right[2:] == entry[2:]:
+                        variants.append(table[:i] + [entry._replace(end=right.end)] + table[i+2:])
+                    break
+    return any(encode_cleanup_table(table) == code.co_exceptiontable for table in variants[1:])
+
+
+def _sklearn_function(function):
+    if type(function) is not FunctionType:
+        return False
+    namespace = function.__globals__
+    name = namespace.get('__name__')
+    provider = modules.get(name) if type(name) is str and (name == 'sklearn' or name.startswith('sklearn.')) else None
+    return isinstance(provider, ModuleType) and vars(provider) is namespace
+
+
+def _standard_run_search(run):
+    return (run is getattr_static(GridSearchCV, '_run_search', None) and _sklearn_function(run)
+            and run.__code__.co_qualname == GridSearchCV.__qualname__ + '._run_search')
+
+
+def _search_evaluator(function):
+    """Qualify sklearn's bound validation wrapper without importing its private factory."""
+    if not _sklearn_function(function) or len(function.__code__.co_freevars) != 2:
+        return None
+    body = getattr(function, '__wrapped__', None)
+    # Anchor the delegate in the public class's actual fit declaration. Its
+    # private defining class, decorator and implementation may move separately.
+    declared = getattr_static(GridSearchCV, 'fit')
+    if type(declared) is not FunctionType or body is not getattr(declared, '__wrapped__', None):
+        return None
+    sklearn = modules['sklearn']
+    api_aliases = []
+    for public in ('get_config', 'config_context'):
+        public_api = vars(sklearn).get(public)
+        if callable(public_api):
+            api_aliases.extend((name, public) for name in function.__code__.co_names
+                               if name != public and function.__globals__.get(name) is public_api)
+    # The verified wrapper branches only on the special incremental-fit
+    # name. The public fit declaration can forward to another private name.
+    if (_sklearn_function(body) and type(body.__name__) is str and body.__name__ != 'partial_fit'
+            and any(cell.cell_contents is body for cell in function.__closure__)
+            and any(cell.cell_contents is False for cell in function.__closure__)
+            and _validation_wrapper_matches(function.__code__, int(function.__closure__[0].cell_contents is not body),
+                                            tuple(api_aliases))):
+        evaluator = _fit_with_local_evaluator(body.__code__)
+        if evaluator is not None:
+            fit, native, task, checked_source = evaluator
+            namespace = body.__globals__
+            normalizer = _search_global(body.__code__, namespace, 'check_cv', model_selection.check_cv)
+            parallel_module = modules.get('sklearn.utils.parallel')
+            factory = _search_global(task, namespace, 'delayed', getattr(parallel_module, 'delayed', None))
+            executor = _search_global(body.__code__, namespace, 'Parallel', getattr(parallel_module, 'Parallel', None))
+            if normalizer is not None and executor is not None:
+                fold_code = None if factory is None else _local_fold_task(native, task, factory)
+                return fit, native, fold_code, normalizer, factory, executor, checked_source
+    return None
+
+
+def _custom_search_fit(search, fit, ordinary_lookup):
+    """Recognize an explicit user override without rebinding a fit descriptor."""
+    declared = getattr_static(GridSearchCV, 'fit')
+    target = fit.func if type(fit) is partial else fit
+    if type(target) is MethodType and target.__self__ is search:
+        function = target.__func__
+        if (function is declared
+                or (type(function) is FunctionType and _search_evaluator(function) is not None)):
+            return False
+    elif type(fit) is partial and target is declared and fit.args and fit.args[0] is search:
+        return False
+    stored = getattr_static(search, 'fit', _MISSING)
+    if ordinary_lookup and stored is not _MISSING:
+        # An inherited (or explicitly aliased) sklearn descriptor can return
+        # any callable. A distinct instance or subclass override owns its inputs.
+        return stored is not declared
+    if stored is declared and type(declared) is not FunctionType:
+        # Dynamic lookup and the descriptor can both select a bound method.
+        return False
+    if type(fit) is MethodType:
+        function = fit.__func__
+        if (stored is fit
+                or (type(function) is FunctionType and function is not declared
+                    and getattr_static(type(search), function.__name__, None) is function)):
+            # A user-supplied bound method owns its inputs and receiver.
+            return True
+    return stored is fit and type(fit) is FunctionType
+
+
+def _require_shared_search_backend():
+    get_backend = getattr(_joblib_parallel, 'get_active_backend', None)
+    if not callable(get_backend) or not getattr(get_backend()[0], 'supports_sharedmem', False):
+        raise ValueError('Use a shared-memory backend with this search implementation: '
+                         "joblib.parallel_config(backend='threading') or backend='sequential'. "
+                         'Keep that backend active throughout fit, even when n_jobs=1 on entry.')
 
 
 def fit_shared_fold_search(search, X, y, **fit_params):
@@ -3037,7 +5271,7 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     search : GridSearchCV
         The supplied object, fitted in place. A successful refit on the shared
         route produces a normal KernMD with independent, writable fitted
-        feature storage and restores the original constructor estimator.
+        feature storage. The search keeps its public constructor estimator throughout.
         On the fallback route, GridSearchCV refits the selected estimator
         when refitting is enabled.
 
@@ -3058,6 +5292,23 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     contiguous memory order differs from the backing map. If a setup callback
     will switch a serial search to process workers, make owning copies of
     those affected inputs before calling the helper.
+    An unrecognized public fit wrapper or an ambiguous fit binding requires
+    a threading or sequential joblib backend throughout fit, even when n_jobs
+    is initially one. A wrapper can change its worker count, folds or inputs
+    before delegating to sklearn. It receives the original inputs. With a
+    recognized sklearn fit and an unfamiliar joblib transport, simple process
+    searches still snapshot direct NumPy inputs. Use integer CV, a standard
+    sklearn splitter with process-safe state, or reusable owning fold indices.
+    The helper checks the actual splits before submitting them. Explicit custom fit methods
+    receive the caller's original arguments and handle their own worker inputs.
+    Searches requiring callback-time or worker-only preparation must use a
+    supported transport. When batch preparation is required, the helper checks
+    that each result came from its prepared worker batch before sklearn
+    accepts the scores or refits. Worker scorers may already have run if an
+    executor bypasses that preparation. For an unfamiliar implementation with callbacks,
+    use joblib.parallel_config(backend='threading') or
+    backend='sequential' and keep that context effective throughout fitting.
+    A callback can change n_jobs after this initial check.
     For an exact pandas DataFrame used as X, the helper checks the executor
     selected for candidate evaluation. With stock fit, it preserves integer
     values when selecting sparse uint64 feature folds. For an overridden fit
@@ -3084,8 +5335,15 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     If a custom serializer prevents this protection, build the selectors
     and their scorer references from owning arrays before fitting.
     This includes explicit folds passed through sklearn's check_cv, either
-    as the constructor cv or as a splitter selected for an evaluation. A
-    scorer reading a separately retained alternate splitter should use
+    as the constructor cv or as a splitter selected for an evaluation.
+    With unfamiliar iterable splitter storage, process workers require
+    inspectable numeric folds and safely transportable stored state. Extra
+    splitter metadata can refer to the search, its selected records and
+    indices. Independent metadata must contain inspectable in-memory data.
+    An unbound object array in extra splitter metadata must be an exact
+    NumPy ndarray with its own aligned, C- or F-contiguous storage and no base.
+    Use n_jobs=1 or a threading backend for opaque metadata or unbound maps.
+    A scorer reading a separately retained alternate splitter should use
     owning indices in that splitter. When a different splitter supplies all
     the fitting rows, use owning indices for unrelated public folds read by
     the scorer as well. If a callback or subclass replaces a
@@ -3146,14 +5404,11 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     can change memory layout and floating-point reduction order; this helper
     does not provide a general no-slowdown guarantee.
 
-    On a shared-path error or interruption, the original constructor estimator
-    and prior scorer identity (or absence) are restored. A private partial best
-    estimator is converted to a normal KernMD without another fit. Other partial
-    or previous learned attributes follow sklearn behavior; this is not a
-    transactional rollback. If that conversion itself fails, the private partial
-    estimator is discarded and the original exception is preserved. Unsupported
-    stock-path failures keep ordinary sklearn behavior. Concurrent use of the
-    same search or mutation of private helper state is unsupported.
+    Candidate snapshots are local to verified serial fold jobs. Callback setup,
+    split selection, scoring configuration and final refit use sklearn's public
+    search, estimator and data. On an error or interruption, the helper
+    releases the fold cache and preserves the original exception. Sklearn may
+    already have assigned fitted attributes when a fit fails.
 
     Raises
     ------
@@ -3180,35 +5435,90 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     info = {'route': 'stock', 'reason': None, 'completed': False}
     search.shared_fold_info = info
     _check_sparse_search_target(y)
-    reason = _eligibility(search, X, y, fit_params)
+    # Bind once, before either path can substitute an estimator or arguments.
+    fit = search.fit
+    evaluator = (_search_evaluator(fit.__func__)
+                 if type(fit) is MethodType and fit.__self__ is search
+                 and type(fit.__func__) is FunctionType else None)
+    ordinary_lookup = (getattr_static(type(search), '__getattribute__') is object.__getattribute__
+                       and getattr_static(type(search), '__getattr__', _MISSING) is _MISSING)
+    defer_frame = type(X) is getattr(modules.get('pandas'), 'DataFrame', None)
+    if evaluator is None:
+        if _custom_search_fit(search, fit, ordinary_lookup):
+            info['reason'] = 'custom_fit'
+        else:
+            # Entry settings say nothing about what an opaque wrapper will
+            # pass to sklearn. Preserve its arguments in a shared-memory fit.
+            info['reason'] = 'unrecognized_fit'
+            _require_shared_search_backend()
+            if defer_frame and _parallel_search_features(X, 1, process=False) is not X:
+                raise ValueError('This search implementation needs owning, fold-safe DataFrame '
+                                 'features. Supply those features before fit.')
+        result = fit(X, y, **fit_params)
+        info['completed'] = True
+        return result
+
+    wrapper = fit.__func__
+    stock_fit = wrapper.__wrapped__
+    # sklearn's validation or callback context may temporarily move a public
+    # registration out of the search before it calls the fit body. It may
+    # also register an observer during validation. Preserve both observations.
+    entry_callbacks = _search_has_callbacks(search, stock_fit, evaluator)
+
+    def validated_fit(search, X, y=None, **params):
+        return _fit_validated_search(search, X, y, params, stock_fit, evaluator, ordinary_lookup, info,
+                                     entry_callbacks)
+
+    # Let sklearn validate the real constructor and run its context managers
+    # once. Decide what can be shared or transported when it delegates, using
+    # the arguments and worker policy that validation actually left in place.
+    validated_fit.__name__ = stock_fit.__name__
+    cells = tuple(CellType(validated_fit) if cell.cell_contents is stock_fit else cell for cell in wrapper.__closure__)
+    fit = FunctionType(wrapper.__code__, wrapper.__globals__, wrapper.__name__, wrapper.__defaults__, cells)
+    fit.__kwdefaults__ = wrapper.__kwdefaults__
+    result = fit(search, X, y, **fit_params)
+    info['completed'] = True
+    return result
+
+
+def _fit_validated_search(search, X, y, fit_params, stock_fit, evaluator, ordinary_lookup, info, entry_callbacks):
+    defer_frame = type(X) is getattr(modules.get('pandas'), 'DataFrame', None)
+    has_callbacks = entry_callbacks or _search_has_callbacks(search, stock_fit, evaluator)
+    reason = _eligibility(search, X, y, fit_params, has_callbacks)
+    if reason is None:
+        active = getattr(_joblib_parallel, 'get_active_backend', None)
+        if callable(active) and active()[0].effective_n_jobs(1) != 1:
+            reason = 'search_options'
     if reason is not None:
         info['reason'] = reason
-        has_callbacks = (hasattr(GridSearchCV, 'set_callbacks')
-                         and (getattr(search, '_skl_callbacks', None)
-                              or hasattr(search, '_parent_callback_ctx')))
-        # Instrumentation can wrap either class and can be removed between fits.
-        # Only specialize sklearn's own inherited fit body on this call.
-        fit = search.fit
-        stock_body = None
-        if (type(fit) is MethodType and fit.__self__ is search and type(fit.__func__) is FunctionType
-                and fit.__func__ is getattr_static(_search.BaseSearchCV, 'fit')
-                and fit.__func__.__code__ is _FIT_WRAPPER_CODE
-                and _FIT_WRAPPER_CODE.co_freevars == ('fit_method', 'prefer_skip_nested_validation')
-                and fit.__func__.__globals__ is _fit_context.__globals__):
-            body = getattr(fit.__func__, '__wrapped__', None)
-            fit_method, validation_policy = fit.__func__.__closure__
-            if (type(body) is FunctionType and body.__globals__ is vars(_search)
-                    and body.__code__.co_qualname == 'BaseSearchCV.fit'
-                    and fit_method.cell_contents is body and validation_policy.cell_contents is False):
-                stock_body = body
-        jobs = search.n_jobs if stock_body is not None else _MISSING
-        defer_frame = type(X) is getattr(modules.get('pandas'), 'DataFrame', None)
-        if (stock_body is not None and (jobs is None or isinstance(jobs, Integral))
-                and (jobs != 1 or has_callbacks or defer_frame)):
+        stored_jobs = getattr_static(search, 'n_jobs', _MISSING)
+        dynamic_jobs = (not ordinary_lookup or stored_jobs is _MISSING
+                        or getattr_static(type(stored_jobs), '__get__', None) is not None)
+        # A dynamic n_jobs descriptor may select processes during sklearn's fit.
+        jobs = 2 if dynamic_jobs else stored_jobs
+        if jobs is None or isinstance(jobs, Integral):
             # Read stored data without binding a possibly stateful cv descriptor.
             # The fit-local check_cv sees the actual value after callback setup.
             entry_cv = getattr_static(search, 'cv', _MISSING)
             process = _uses_worker_processes(jobs)
+            # Callbacks may select the actual backend during sklearn setup.
+            unadapted = process and not has_callbacks and not _joblib_fold_protocol_available(_MISSING)
+            if unadapted:
+                run_method = getattr_static(search, '_run_search', None)
+                if (dynamic_jobs or entry_cv is _MISSING
+                        or getattr_static(type(entry_cv), '__get__', None) is not None):
+                    raise ValueError('This unfamiliar search implementation cannot verify dynamic '
+                                     'worker or fold selection. Use a threading or sequential '
+                                     'shared-memory backend.')
+                if not _standard_run_search(run_method):
+                    raise ValueError('This search implementation cannot prepare dynamically selected '
+                                     'folds for process workers. Use n_jobs=1.')
+                active = getattr(_joblib_parallel, 'get_active_backend', None)
+                entry_backend = active()[0] if callable(active) else None
+                _check_unadapted_folds(entry_cv, jobs, search, backend=entry_backend)
+                if defer_frame and _parallel_search_features(X, jobs) is not X:
+                    raise ValueError('This search implementation needs owning, fold-safe DataFrame '
+                                     'features. Supply those features before fit.')
             if process:
                 _reject_mapped_objects(entry_cv, jobs)
                 if not defer_frame:
@@ -3217,52 +5527,28 @@ def fit_shared_fold_search(search, X, y, **fit_params):
                     _parallel_search_features(X, jobs, check_only=True)
                 y = _parallel_search_input(y, jobs)
                 fit_params = {key: _parallel_search_input(value, jobs) for key, value in fit_params.items()}
-            # Subclass hooks and callbacks can select another method or splitter
-            # during fit. Keep sklearn's native lookups on the real search.
-            run_method = getattr_static(search, '_run_search', None)
-            if (has_callbacks or defer_frame or type(search) is not GridSearchCV
-                    or type(entry_cv) is _ITERABLE_CV
-                    or getattr_static(GridSearchCV, '__getattribute__') is not object.__getattribute__
-                    or getattr_static(type(entry_cv), '__get__', None) is not None
-                    or _explicit_folds(entry_cv) or type(run_method) is not FunctionType
-                    or run_method.__globals__ is not vars(_search)
-                    or run_method.__code__.co_qualname != 'GridSearchCV._run_search'):
-                result = _fit_process_search(search, X, y, fit_params, stock_body, defer_frame=defer_frame)
-                info['completed'] = True
-                return result
-        result = fit(X, y, **fit_params)
-        info['completed'] = True
-        return result
+        # Even after validation a factory or splitter can change which
+        # executor is entered. Inspect the real one before worker submission.
+        return _fit_process_search(search, X, y, fit_params, stock_fit, evaluator,
+                                   defer_frame=defer_frame, dynamic_jobs=dynamic_jobs,
+                                   has_callbacks=bool(has_callbacks))
 
-    info['route'] = 'shared'
-    store = _FoldDataset(X)
-    original = search.estimator
-    previous_scorer = vars(search).get('scorer_', _MISSING)
+    candidates = _SharedCandidates(search, X, y, info)
+    prior_scorer = vars(search).get('scorer_', _MISSING)
     try:
-        search.estimator = _SharedFoldKernMD(**original.get_params(deep=False))
-        result = search.fit(store, y)
-        _publicize_best(search)
-        if search.scoring is None:
-            # Passthrough scorers retain their constructor estimator.
-            search.scorer_ = check_scoring(original, scoring=None)
-        info.update(store.info())
-        info['completed'] = True
-        return result
+        result = _fit_process_search(search, X, y, {}, stock_fit, evaluator, shared=candidates)
     except BaseException as error:
-        info['completed'] = False
-        # Supported searches are exact GridSearchCV instances with no callbacks.
-        vars(search)['estimator'] = original
-        _restore_scorer(search, previous_scorer)
         try:
-            _publicize_best(search)
-            info.update(store.info())
+            candidates.finish()
         except BaseException as cleanup_error:
-            if type(vars(search).get('best_estimator_')) is _SharedFoldKernMD:
-                vars(search).pop('best_estimator_', None)
             _note_cleanup_error(error, cleanup_error)
         raise
-    finally:
-        vars(search)['estimator'] = original
-        # Break store -> token -> store cycles after recording active statistics.
-        # Returned estimators do not retain tokens; their ndarray bases remain valid.
-        store._tokens.clear()
+    try:
+        candidates.finish()
+    except BaseException:
+        if prior_scorer is _MISSING:
+            vars(search).pop('scorer_', None)
+        else:
+            search.scorer_ = prior_scorer
+        raise
+    return result

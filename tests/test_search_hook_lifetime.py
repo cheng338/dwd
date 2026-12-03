@@ -314,7 +314,7 @@ def test_newobj_ex_constructor_distinct_snapshots():
     record, a, b, c = object(), object(), object(), object()
     records = [record] * 3
     rows = [(a, b), (c, b), (a, b)]
-    splits = SimpleNamespace(cv=_NamedFolds(record, record), checked=SimpleNamespace(cv=records),
+    splits = SimpleNamespace(cv=_NamedFolds(record, record), checked_records=records,
                              rows=rows, worker_cv=rows, fold_arrays={})
     factory = _WorkerCVFactory(splits)
     view = factory.constructor_cv()
@@ -659,7 +659,8 @@ def test_bound_callable_fit_descriptor(monkeypatch, callbacks):
         bound = search.fit
         assert type(bound) is MethodType and bound.__func__ is descriptor
         descriptor.calls.clear()
-        assert fit(search, X, X[:, 0] % 2) is search
+        with parallel_config(backend='sequential'):
+            assert fit(search, X, X[:, 0] % 2) is search
         assert descriptor.calls == [search], 'bound callable fit must run once on the original search'
         np.testing.assert_array_equal(search.predict(X), np.ones(len(X)))
 
@@ -1424,7 +1425,8 @@ def test_callback_class_fit_wrapper_is_called_once(monkeypatch):
         return original_fit(estimator, features, targets, **params)
 
     monkeypatch.setattr(GridSearchCV, 'fit', fitted_with_logging)
-    assert fit_shared_fold_search(search, X, y) is search
+    with parallel_config(backend='sequential'):
+        assert fit_shared_fold_search(search, X, y) is search
     assert calls == [search], 'class-level fit wrapper must run once'
     assert search.best_score_ == 0.5
 
@@ -1488,7 +1490,8 @@ def test_native_process_folds_after_class_fit_restored(tmp_path, monkeypatch):
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         serial = GridSearchCV(DummyClassifier(), {}, cv=2, n_jobs=1).set_callbacks(_Callback())
-        assert module.fit_shared_fold_search(serial, X, y) is serial and calls == [serial]
+        with parallel_config(backend='sequential'):
+            assert module.fit_shared_fold_search(serial, X, y) is serial and calls == [serial]
 
     even = np.array([0, 2, 4])
     path = tmp_path / 'indices.npy'

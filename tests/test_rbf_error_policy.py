@@ -93,7 +93,7 @@ def test_equal_half_gamma_representations_keep_the_same_geometry(kind, offset, d
         estimator, actual = construct(X, kws)
         cross = estimator._compute_kernel(X.copy())
         assert np.geterr() == policy and np.geterrcall() is None
-    assert estimator.kernel_computation_ == "guarded_norm_sum_rel_v2"
+    assert estimator.kernel_computation_ == "owned_guarded_norm_sum_v1"
     np.testing.assert_array_equal(dense(X), original)
     assert not seen  # This exact dyadic fixture has no actual overflow/underflow.
     assert_geometry(actual, expected)
@@ -127,7 +127,7 @@ def test_nonordinary_policy_does_not_silently_select_wrong_no_event_geometry(und
         estimator, actual = construct(X, {"gamma": .5})
         assert np.geterr() == policy and np.geterrcall() is sink
     reference = oracle(X, X, .5)
-    assert estimator.kernel_computation_ == "guarded_norm_sum_rel_v2"
+    assert estimator.kernel_computation_ == "owned_guarded_norm_sum_v1"
     assert_geometry(actual, reference)
     assert sink.events == []
 
@@ -297,7 +297,7 @@ def test_real_fit_and_continuous_prediction_follow_corrected_geometry(kind, chan
         query_K = actual._compute_kernel(Q)
         scores = actual.decision_function(Q)
     assert np.isfinite(scores).all()
-    assert actual.kernel_computation_ == "guarded_norm_sum_rel_v2"
+    assert actual.kernel_computation_ == "owned_guarded_norm_sum_v1"
     assert_geometry(K, oracle(X, X, .5))
     assert_geometry(query_K, oracle(X, Q, .5))
     np.testing.assert_allclose(scores, control.decision_function(Q), rtol=5e-8, atol=5e-10)
@@ -334,7 +334,7 @@ def test_historical_cv_geometry_requires_new_construction_but_not_old_prediction
     np.testing.assert_array_equal(estimator._cv_K, before)
     estimator.fit(X, LABELS)
     control = model().fit(X, LABELS)
-    assert estimator.kernel_computation_ == "guarded_norm_sum_rel_v2"
+    assert estimator.kernel_computation_ == "owned_guarded_norm_sum_v1"
     assert_geometry(estimator._compute_kernel(X.copy()), oracle(X, X, .5))
     np.testing.assert_allclose(estimator.decision_function(X.copy()), control.decision_function(X.copy()),
                                rtol=5e-8, atol=5e-10)
@@ -363,7 +363,7 @@ def test_real_fitted_batch_prediction_preserves_geometry_scores_and_caller_polic
     X = represented(DELTA + 2**40, kind)
     Q = represented(np.vstack((DELTA + [.25, .125], [[40., 40.]])) + 2**40, kind)
     fitted = model().fit(X, LABELS)
-    assert fitted.kernel_computation_ == "guarded_norm_sum_rel_v2"
+    assert fitted.kernel_computation_ == "owned_guarded_norm_sum_v1"
     policy = dict(DEFAULT, under=under)
     captured = []
     with np.errstate(**policy):

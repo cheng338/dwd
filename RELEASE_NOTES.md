@@ -1,4 +1,10 @@
-# DWD 2.0.2
+# DWD 2.0.3.dev3 (development)
+
+This checkout provides the DWD public interfaces used by Ensemble DWD
+0.4.2.dev3. Its companion requires `dwd>=2.0.3.dev3,<2.1`. See the
+[installation instructions](README.md#installation) to build from source.
+
+## DWD 2.0.2
 
 DWD 2.0.2 preserves integer-coordinate sparse features, class labels and
 row selections in cases where dtype conversion or process serialization

@@ -1,19 +1,24 @@
 import numpy as np
 from dwd._objective_mean import objective_mean as _objective_mean
-from copy import deepcopy
+from copy import copy, deepcopy
 from collections import OrderedDict
 from numbers import Integral, Real
+from types import MethodType
 
 from sklearn.base import BaseEstimator
 from sklearn.utils import check_array, check_random_state
-from dwd._validation import (_MixedTemporalObservations, _comparison_labels, _label_source_and_target,
+from dwd._validation import (_MixedTemporalObservations, _binary_class_error,
+                             _comparison_labels, _label_source_and_target,
                              _sorted_class_labels, _temporal_cast,
                              _temporal_comparison_targets, _temporal_label_matches, check_real_X_y,
                              exact_label_matches, require_real)
 
 from dwd.utils import pm1, parameters_equal
 from dwd.gen_dwd import V, V_grad
-from dwd.kernel_utils import KernelClfMixin, _GUARDED_RBF_MODES, _PREDICTION_BATCH_DEFAULT
+from dwd.kernel_utils import (KernelClfMixin, _PREDICTION_BATCH_DEFAULT,
+                              _PREDICTION_JOBS_DEFAULT, _ORIGINAL_DECISION_FUNCTION,
+                              _validate_prediction_jobs)
+from dwd._guarded_rbf import OWNED_MODES, OWNED_NORM_FIRST, OWNED_SEQUENTIAL
 from dwd.cv import run_cv, _validate_dwd_candidate_parameters
 from dwd._eigen import validated_eigh
 from dwd._fit_state import fit_with_cleanup
@@ -91,176 +96,102 @@ def _uses_class_construction_methods(estimator):
 
 
 class KernGDWD(KernelClfMixin, BaseEstimator):
-    r"""
-    Kernel Generalized Distance Weighted Discrimination
+    r"""Fit a binary kernel generalized distance-weighted discrimination classifier.
 
-    Fits kernel generalized DWD with the loss-plus-penalty formulation of
-    Wang and Zou (2018), Another look at distance-weighted discrimination,
-    JRSS B 80(1), 177-198, https://doi.org/10.1111/rssb.12244.
-    The default solver uses majorization-minimization (MM); an explicit
-    L-BFGS backend is also available.
+    Minimize the mean generalized DWD loss plus a penalty on the squared
+    kernel norm, with a free intercept (Wang and Zou, 2018,
+    https://doi.org/10.1111/rssb.12244). Use ``fit(X, y)`` to train,
+    ``predict(X)`` for labels and ``decision_function(X)`` for signed scores.
 
     Parameters
     ----------
-    lambd : float, default=1.0
-        Coefficient of alpha.T @ K @ alpha in the objective
-        mean(V_q(y * f)) + lambd * alpha.T @ K @ alpha. The intercept is
-        unregularized. Must be positive.
-        This parameter is not the SOCP slack penalty C.
-
-    q : float, default=1.0
-        Positive generalized DWD loss exponent. q=1 gives standard DWD.
-
+    lambd : positive float, default=1.0
+        Weight on the squared kernel norm ``alpha.T @ K @ alpha``. Larger
+        values strengthen regularization. SOCP models use a separate slack penalty C.
+    q : positive float, default=1.0
+        DWD loss exponent. Use 1 for standard DWD.
     kernel : str or callable, default='linear'
-        Named pairwise kernel, 'precomputed', or a matrix-level callable
-        ``kernel(X_train, X_query, **kernel_kws)`` returning training-by-query values.
-
+        Pairwise kernel such as 'linear' or 'rbf'. A matrix callable takes
+        ``(X_train, X_query, **kernel_kws)`` and returns training-by-query
+        values. For 'precomputed', fit on a square dense training Gram matrix
+        and supply query-by-training values at prediction.
     kernel_kws : dict or None, default=None
-        Kernel keyword arguments, such as {'gamma': 0.1} for the RBF kernel.
-
-    rbf_computation : {'standard', 'direct'}, default='standard'
-        Standard selectively repairs cancellation-sensitive distances for
-        qualified named RBF kernels in Schur mode, retaining the ordinary
-        construction for other pairs. The fitted construction policy is saved
-        so later predictions and CV caches use consistent kernel arithmetic.
-        Direct evaluates coordinate differences for named RBF kernels in Schur
-        mode, with range-safe exceptional handling. It can change floating-point
-        kernel entries, fitted coefficients and selected observations. It can
-        also cost substantially more. Only gamma is accepted in kernel_kws.
-        The fitted policy is retained for scoring;
-        supplied training K and replaced construction hooks are unsupported.
-
-    affine_computation : {'standard', 'joint'}, default='joint'
-        Evaluation policy for the full decision expression K @ alpha + b in
-        public fits, including explicit validation-stopping scores. Joint avoids
-        rounding the dot product before cancellation with the intercept. It
-        refines uncertain rows and can use expensive exact rational recovery
-        for exceptional range or unresolved signs. Ordinary accepted scores are
-        not guaranteed correctly rounded. Kernel construction, solver updates,
-        objective checks and the score > 0 tie rule are unchanged. Corrected
-        scores may change predictions, CV selection or validation stopping.
-        New models and objects missing this requested parameter use joint
-        scoring for cloning and new fits. Explicit stored standard requests
-        remain standard. Existing predictions use fitted policy metadata;
-        missing fitted affine metadata is interpreted as standard.
-        The fitted ``affine_computation_`` policy survives constructor changes;
-        refit to change it. Callback training scores retain solver arithmetic.
-
-    exact_recovery : {'standard', 'extended'}, default='standard'
-        Resource profile for lazy certified MM recovery after ordinary numerical
-        failure. Extended requires Schur mode and raises the exact rank and
-        rational bit caps from 16/4096 to 32/8192. Both profiles retain the
-        65,536-entry and 1,000,000-operation caps for factor preparation and
-        each MM preparation/step, with unchanged complete-PSD and accuracy
-        checks. This can recover additional small problems at substantial cost;
-        it does not guarantee convergence or bound wall time and total memory.
-        Healthy fits and L-BFGS do not use this recovery. ``exact_recovery_`` records
-        the fitted profile; changing the constructor parameter requires refitting.
-
-    linear_action : {'factor', 'inverse'}, default='factor'
-        Computation of the shifted Cholesky system's inverse action in optimized
-        Schur MM. Factor uses triangular solves; inverse constructs a dense B
-        once per solve, then uses B @ rhs. Both retain the same original-kernel
-        acceptance, refinement and bounded recovery. Inverse is explicit and
-        may cost more for short or early-stopped fits; there is no size selector.
-        Auto with a supplied eigensystem, explicit spectral
-        and L-BFGS routes do not support inverse. Explicit Cholesky still checks
-        any supplied eigenpairs. Numerical build refusal uses the factor;
-        allocation failure propagates. Centered, anchor and spectral recovery
-        release B and use their existing actions. ``requested_linear_action_``
-        preserves intent; ``linear_action_`` records the final active action.
-        B is private to one solve and is neither fitted state nor a CV cache.
-        Float64 B adds 8*n*n bytes, with inverse construction potentially holding
-        three such arrays simultaneously, plus vectors and native workspace.
-        Thus B alone is 512 MiB at n=8192 or 2 GiB at n=16384; total fit memory
-        also includes the kernel, factor, features and other existing state.
-
-    max_iter, obj_tol, random_state:
-        Maximum accepted MM updates per attempt, absolute successive-objective
-        stopping tolerance,
-        and initialization seed. Objective tolerance is not a stationarity proof.
-
-    backend : {'auto', 'spectral', 'cholesky', 'lbfgs'}, default='auto'
-        Optimized auto uses a supplied eigenbasis, or a Cholesky factor of the
-        shifted kernel. Cholesky solves are checked against the original MM equations;
-        bounded refinement and a centered factor can recover inaccurate solves.
-        Recovery does not change the objective. Spectral uses a checked
-        eigenbasis, with spectral refinement.
-        Invalid supplied eigenpairs are rejected. For trusted internally
-        generated RBF kernels, optimized auto fits without a
-        callback, including explicit restart acceleration, may restart once
-        through the existing spectral backend after
-        constrained MM recovery is exhausted. The original initialization,
-        kernel and stopping settings are reused. The successful attempt keeps
-        max_iter; discarded work and total time are reported separately, so
-        total work can exceed one attempt. Explicit backends retain their
-        behavior. Unresolved failures raise rather than return an unchecked
-        model. Spectral retry keeps its original-kernel score/objective checks;
-        it does not waive or reuse a rejected Cholesky coefficient state.
-        For the exact estimator's uncached, internally constructed dense linear
-        kernel, optimized L-BFGS reports its final objective, stationarity and
-        dual certificate using the represented training features. Original
-        optimizer and kernel-reconstruction checks, coefficients and prediction
-        arithmetic are retained. Supplied kernels/eigenpairs, sparse inputs,
-        subclasses and modified construction methods retain their prior route.
-        Unsupported feature arithmetic raises rather than erasing derivatives.
-
+        Kernel keyword arguments. For RBF, ``{'gamma': 0.1}`` sets the
+        coefficient of squared distance. Larger gamma narrows the kernel.
     stopping : {'objective', 'fixed', 'optimality', 'validation'}, default='objective'
-        The default retains the absolute successive-objective rule, obj_tol=1e-5
-        and max_iter=100 per attempt. Validation stopping requires explicit
-        validation_data. An eligible automatic spectral restart can add discarded
-        work, recorded separately from the successful attempt.
-
+        Stop on successive objective change, use a fixed update budget, check
+        stationarity, or return the best monitored state, respectively.
+        Validation requires ``fit(..., validation_data=(X_monitor, y_monitor))``
+        with monitoring data drawn from the training fold.
+    max_iter : nonnegative int, default=100
+        Maximum updates per solver attempt. Automatic recovery can add an
+        attempt. A callback or L-BFGS termination can end a fixed run early.
+    obj_tol : nonnegative float, default=1e-5
+        Stop in objective mode when the absolute objective change falls below
+        this value. Inspect ``converged_`` for the separate stationarity check.
+    tol : positive float, default=1e-6
+        Upper bound on the stationarity residual for numerical convergence.
+    patience : positive int, default=3
+        Stop validation after this many consecutive non-improving checkpoints.
+    min_delta : nonnegative float, default=0.0
+        Validation accuracy must exceed the previous best by more than this amount.
+    check_interval : positive int, default=1
+        Check validation accuracy on update 1, multiples of this interval,
+        and the last scheduled update.
     initialization : {'zero', 'random'}, default='zero'
-        Start with zero coefficients. Random uses a Gaussian unit vector
-        controlled by random_state. Explicit fit-time alpha_init overrides
-        this setting; offset_init independently sets the initial intercept.
-
-    tol, patience, min_delta, check_interval:
-        Numerical optimality tolerance and explicit validation-stopping controls.
-
-    callback : callable or None
-        Receives an iteration snapshot. Returning True or raising StopIteration
-        requests a stop; snapshot arrays cannot modify the solver's state.
-        Spectral-coordinate and L-BFGS checkpoints are checked against the
-        original kernel before callbacks or validation observe them. These
-        numerical checks add work only when such observations are requested.
-
-    prediction_batch_size : positive int or None
-        Bound the number of query rows used in each prediction kernel allocation.
-
+        Start coefficients at zero or a Gaussian random unit vector.
+        Fit-time ``alpha_init`` overrides this choice. Use ``offset_init``
+        to set the intercept separately.
+    random_state : int, RandomState or None, default=None
+        Seed or generator for random coefficient initialization.
+    callback : callable or None, default=None
+        Receives a solver snapshot. Return True or raise StopIteration to stop.
+        A callback disables the automatic fresh spectral retry.
+    backend : {'auto', 'spectral', 'cholesky', 'lbfgs'}, default='auto'
+        Automatic majorization-minimization (MM) uses a supplied or cached
+        eigenbasis, otherwise Cholesky. Eligible internally built RBF fits
+        can retry with spectral MM. Choose 'lbfgs' for the L-BFGS optimizer.
     acceleration : {'auto', None, 'restart'}, default='auto'
-        Auto uses score-space momentum with objective-based restart on
-        Schur MM (including spectral), and no acceleration on L-BFGS.
-        Explicit None preserves ordinary MM; explicit restart remains
-        unsupported on L-BFGS. Resolution never depends on
-        stopping policy, data, size, tolerance or observed convergence.
-        It preserves the objective and free intercept but changes the
-        finite-iteration estimator. Objective-change stopping need not give the
-        same solution quality as ordinary MM. Spectral backend requests remain spectral.
-        The constructor request is not mutated. ``requested_acceleration_`` and
-        ``acceleration_`` record the fitted request and effective policy.
-        Missing requested acceleration uses auto for cloning and new fits;
-        an explicitly stored None continues to request ordinary MM.
-
+        Auto uses restarted MM and disables acceleration for L-BFGS. None
+        disables acceleration. Explicit 'restart' requires MM.
     residual_check_order : {'auto', 'refinement_first', 'adaptive'}, default='auto'
-        Auto selects adaptive scheduling for optimized Schur Cholesky MM,
-        including acceleration='restart', when no supplied or cached
-        eigenbasis is used. Other supported routes retain refinement_first.
-        Explicit values retain their previous supported-route validation.
-        Adaptive first observes two discarded refinement trials whose original
-        states pass the accurate residual checks, then probes those same checks
-        before trying a correction. A declined or failed probe falls back to
-        refinement. Accuracy gates and recovery budgets are unchanged, but a
-        different accepted coefficient state can change finite-iteration results.
-        Explicit spectral and L-BFGS routes do not support adaptive ordering.
-        Automatic spectral recovery, if needed,
-        uses refinement_first; anchor recovery retains its original checks.
-        ``requested_residual_check_order_`` preserves the fit request and
-        ``residual_check_order_`` records the successful attempt's policy.
-        Diagnostics also record the initial attempt's order after resolution.
-        Missing requested residual order uses auto for cloning and new
-        fits. Explicit stored refinement_first requests remain unchanged.
+        Order of residual checks and refinement. Auto uses adaptive checks on
+        Cholesky MM without an eigenbasis and refinement first elsewhere.
+        Explicit 'adaptive' requires a Cholesky route.
+    rbf_computation : {'standard', 'direct'}, default='standard'
+        Standard repairs cancellation-sensitive distances for eligible RBF fits.
+        Direct uses coordinate differences for every pair and can cost more.
+        It requires built-in RBF construction from features. The only optional
+        keyword is ``gamma`` (None or a finite nonnegative value).
+    affine_computation : {'standard', 'joint'}, default='joint'
+        Joint scores ``K @ alpha + b`` with the intercept included in the sum.
+        Standard rounds the kernel product first. Joint can cost more and
+        change signs near zero. Refit to change the fitted scoring policy.
+    exact_recovery : {'standard', 'extended'}, default='standard'
+        Budget for bounded exact recovery after an MM numerical failure.
+        Extended permits higher rank and larger integers at potentially
+        substantial cost. L-BFGS does not use this recovery.
+    linear_action : {'factor', 'inverse'}, default='factor'
+        Use triangular solves or build a dense inverse action for Cholesky MM.
+        Inverse requires explicit Cholesky or auto without an eigenbasis and
+        adds an 8-byte-per-entry square matrix plus setup workspace.
+    prediction_batch_size : positive int or None, default=None
+        Maximum query rows per prediction kernel block. None uses the whole query.
+    prediction_jobs : {1, 2}, default=1
+        Two workers can score separate batches on eligible dense Gaussian fits
+        with one native thread per worker. Other predictions run serially.
+
+    Attributes
+    ----------
+    termination_reason_ : str
+        Reason the solver stopped, such as 'objective_tolerance' or 'max_iter'.
+    converged_ : bool
+        Whether the returned model passed the stationarity check at ``tol``.
+
+    Notes
+    -----
+    In the matching DWD source, ``docs/choosing_options.md`` compares settings.
+    ``docs/kernel_dwd.md`` covers input formats, solver diagnostics and recovery.
     """
 
     # Missing requested settings use current constructor defaults.
@@ -295,7 +226,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
                  callback=None, prediction_batch_size=None,
                  acceleration='auto', residual_check_order='auto',
                  rbf_computation='standard', affine_computation='joint',
-                 exact_recovery='standard', linear_action='factor'):
+                 exact_recovery='standard', linear_action='factor', prediction_jobs=1):
         self.acceleration = acceleration
         self.residual_check_order = residual_check_order
         self.rbf_computation = rbf_computation
@@ -320,6 +251,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         self.check_interval = check_interval
         self.callback = callback
         self.prediction_batch_size = prediction_batch_size
+        self.prediction_jobs = prediction_jobs
 
     def __sklearn_is_fitted__(self):
         """CV preparation alone does not create a fitted predictor."""
@@ -354,7 +286,8 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         -------
         self : object
         """
-        linear_feature_methods = _linear_feature_methods_unchanged(self)
+        linear_route = (_linear_construction_route(self)
+                        if self.backend == 'lbfgs' and K is None and K_eig is None else None)
         self._validate_options(validation_data)
         effective_acceleration = resolve_acceleration(self.acceleration,
             backend=self.backend)
@@ -366,8 +299,10 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype=np.float64)
         self.classes_ = _sorted_class_labels(y)
-        if len(self.classes_) != 2:
-            raise ValueError('KernGDWD requires exactly two classes.')
+        classes = self.classes_
+        class_count = len(classes)
+        if class_count != 2:
+            raise _binary_class_error('KernGDWD', classes, class_count)
         self.n_features_in_ = X.shape[1]
         X = self._capture_kernel_basis(X)
         internally_constructed = K is None
@@ -377,19 +312,35 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         self.kernel_self_construction_ = None
 
         if K is None:
-            if self._cv_cache_matches(X):
-                used_cv_cache = True
-                K = self._cv_K
-                self.kernel_computation_ = getattr(
-                    self, '_cv_kernel_computation', 'sklearn')
-                self.kernel_symmetry_correction_ = getattr(
-                    self, '_cv_kernel_symmetry_correction', 0.0)
-                self.kernel_self_construction_ = getattr(
-                    self, '_cv_rbf_self_generation', None)
+            linear_context = _linear_fit_context(self) if _is_named_linear(self) else None
+            cache_check = self._cv_cache_matches
+            if _bound_to(cache_check, self, _ORIGINAL_CV_CACHE_MATCHES):
+                used_cv_cache = self._cv_inputs_match(X)
+            else:
+                used_cv_cache = cache_check(X)
+            if used_cv_cache and _linear_cache_needs_comparison(self):
+                # The live evaluator can change even while X and the kernel
+                # name stay fixed. Keep its result on a miss as well as a hit.
+                K = self._compute_training_kernel(X)
+                used_cv_cache = np.array_equal(K, self._cv_K)
+            if used_cv_cache:
+                if K is None:
+                    K = self._cv_K
+                    self.kernel_computation_ = getattr(
+                        self, '_cv_kernel_computation', 'sklearn')
+                    self.kernel_symmetry_correction_ = getattr(
+                        self, '_cv_kernel_symmetry_correction', 0.0)
+                    self.kernel_self_construction_ = getattr(
+                        self, '_cv_rbf_self_generation', None)
                 if K_eig is None:
                     K_eig = self._K_eig
-            else:
+            elif K is None:
                 K = self._compute_training_kernel(X)
+            if linear_context is not None:
+                jobs, standard, *filtered = linear_context
+                if (standard or filtered) and _linear_fit_context(self) != linear_context:
+                    linear_context = jobs, False
+                self._linear_kernel_context_ = linear_context
         if np.shape(K) != (X.shape[0], X.shape[0]):
             raise ValueError('K must be the square training kernel for X.')
         # Normalize the public array-like argument for both solve and diagnostics.
@@ -409,15 +360,14 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         # ordinary dense linear construction. In particular, a supplied K,
         # supplied eigenbasis or reused cache does not inherit provenance
         # merely because the estimator currently says kernel='linear'.
-        linear_features = (
-            linear_feature_methods and _linear_feature_methods_unchanged(self)
-            and internally_constructed and not used_cv_cache and K_eig is None
-            and self.backend == 'lbfgs'
-            and type(self.kernel) is str and self.kernel == 'linear'
-            and (self.kernel_kws is None
-                 or (type(self.kernel_kws) is dict and not self.kernel_kws))
-            and type(X) is np.ndarray and X.dtype == np.dtype(np.float64)
-            and X is self._Xfit)
+        linear_features = False
+        if (linear_route is not None and not used_cv_cache and K_eig is None
+                and type(X) is np.ndarray and X.dtype == np.dtype(np.float64)
+                and X is self._Xfit):
+            final_linear_route = _linear_construction_route(self)
+            linear_features = (final_linear_route == linear_route == 'standard'
+                               or (final_linear_route is not None
+                                   and _matches_linear_gram(X, K)))
         # A known family name alone does not establish construction
         # provenance when a subclass or an instance replaces either method.
         can_restart = (
@@ -470,6 +420,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
                              "'auto' was removed; use 'zero' instead.")
         if self.callback is not None and not callable(self.callback):
             raise TypeError('callback must be callable or None.')
+        _validate_prediction_jobs(self.prediction_jobs)
         batch = self.prediction_batch_size
         if batch is not None and (isinstance(batch, (bool, np.bool_)) or
                                  not isinstance(batch, Integral) or batch <= 0):
@@ -496,11 +447,11 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
                 and _uses_class_construction_methods(self)
                 and self._known_psd_kernel())
 
-    def _guarded_rbf_eligible(self):
-        from .kernel_utils import _ORIGINAL_COMPUTE_KERNEL
+    def _guarded_rbf_eligible(self, *, warn_on_fallback=False):
+        from . import kernel_utils, _rbf
         if not (self.rbf_computation == 'standard'
                 and isinstance(self.kernel, str) and self.kernel == 'rbf'
-                and getattr(self._compute_kernel, '__func__', None) is _ORIGINAL_COMPUTE_KERNEL
+                and getattr(self._compute_kernel, '__func__', None) is kernel_utils._ORIGINAL_COMPUTE_KERNEL
                 and getattr(self._compute_training_kernel, '__func__', None) is _ORIGINAL_TRAINING_KERNEL
                 and getattr(self._known_psd_kernel, '__func__', None) is _ORIGINAL_KNOWN_PSD_KERNEL):
             return False
@@ -512,13 +463,19 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             return False
         if set(kws or {}) - {'gamma'} or not self._known_psd_kernel():
             return False
-        from ._prediction_norms import standard_kernel_sources_ok
-        return standard_kernel_sources_ok()
+        # An explicit DWD construction override keeps its historical route.
+        # Dependency dispatchers, registries and pairwise evaluators are never
+        # consulted by an otherwise eligible named Gaussian.
+        supported = (kernel_utils.pairwise_kernels is kernel_utils._IMPORTED_PAIRWISE_KERNELS
+                     and _rbf.norm_sum_rbf is _rbf._ORIGINAL_NORM_SUM_RBF
+                     and _rbf._norm_sum_rbf_with_norms is _rbf._ORIGINAL_SUM_WITH_NORMS)
+        if not supported and warn_on_fallback:
+            kernel_utils._warn_unguarded_rbf()
+        return supported
 
     def _compute_training_kernel(self, X):
         """Construct the requested RBF policy without changing solver checks."""
         from ._rbf_self_construction import POLICY, qualified
-        trusted_self = qualified(self, X)
         self.kernel_self_construction_ = None
         if self.rbf_computation == 'direct':
             self._validate_direct_rbf_configuration()
@@ -526,10 +483,14 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             self.kernel_computation_ = 'direct_v1'
             self.kernel_symmetry_correction_ = 0.0
             return self._compute_kernel(X)
-        guarded = self._guarded_rbf_eligible()
-        self.kernel_computation_ = 'guarded_sklearn_rel_v2' if guarded else 'sklearn'
-        if trusted_self:
-            self.kernel_computation_ = 'guarded_norm_sum_rel_v2'
+        eligible = self._guarded_rbf_eligible
+        if getattr(eligible, '__func__', None) is _ORIGINAL_GUARDED_RBF_ELIGIBLE:
+            guarded = eligible(warn_on_fallback=True)
+        else:
+            guarded = eligible()
+        trusted_self = guarded and qualified(self, X)
+        self.kernel_computation_ = (OWNED_NORM_FIRST if trusted_self else
+                                    OWNED_SEQUENTIAL if guarded else 'sklearn')
         self.kernel_symmetry_correction_ = 0.0
         K = self._compute_kernel(X)
         if (isinstance(self.kernel, str)
@@ -540,7 +501,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             from ._rbf import self_kernel_asymmetry
             asymmetry, tolerance = self_kernel_asymmetry(K)
             if asymmetry > tolerance:
-                self.kernel_computation_ = 'guarded_norm_sum_rel_v2' if guarded else 'norm_sum'
+                self.kernel_computation_ = OWNED_NORM_FIRST if guarded else 'norm_sum'
                 self.kernel_symmetry_correction_ = asymmetry
                 # Discard the old matrix; reconstruct from trusted features.
                 # Existing PSD/solver checks still apply to the result.
@@ -692,6 +653,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         preparation also leaves the estimator unfitted; checked private caches
         remain subject to their existing data and parameter validity checks.
         """
+        linear_jobs = _standard_linear_cache_jobs(self)
         self._validate_direct_rbf_configuration()
         _validate_affine_computation(self)
         _validate_exact_recovery(self)
@@ -723,9 +685,11 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             # lambd/q candidates. A normal single fit need not do this work.
             self._set_K_eig(K)
         self._cv_K = K
+        self._cv_linear_jobs = (linear_jobs if linear_jobs is not None
+                                and linear_jobs == _standard_linear_cache_jobs(self) else None)
         self._cv_trusted_rbf_construction = bool(trusted_rbf)
         self._cv_kernel_computation = self.kernel_computation_
-        self._cv_rbf_generation = ('relative_guard_v2', self.kernel_computation_)
+        self._cv_rbf_generation = ('owned_guarded_v1', self.kernel_computation_)
         self._cv_rbf_self_generation = getattr(self, 'kernel_self_construction_', None)
         self._cv_kernel_symmetry_correction = self.kernel_symmetry_correction_
         # X is already owned by this preparation, including precomputed mode.
@@ -744,12 +708,26 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         return self
 
     def _cv_cache_matches(self, X):
-        """Invalidate hidden precomputation whenever data or kernel changes."""
+        """Check a proposed CV preparation without changing the fitted model."""
+        if not self._cv_inputs_match(X):
+            return False
+        if not _linear_cache_needs_comparison(self):
+            return True
+        # The CV driver probes before fit captures X. Use a separate basis for
+        # the built-in construction; leave estimator-specific hooks to fit.
+        if not _linear_estimator_methods_ok(self):
+            return False
+        probe = copy(self)
+        X = check_array(promote_sparse_features(X, force_float64=True),
+                        accept_sparse='csr', dtype=np.float64)
+        basis = probe._capture_kernel_basis(X)
+        return np.array_equal(probe._compute_training_kernel(basis), self._cv_K)
+
+    def _cv_inputs_match(self, X):
+        """Check the cached data, parameters and solver policy."""
         from ._rbf_self_construction import POLICY, qualified
         # A new fit must construct its requested self geometry; do not relabel
         # an older cached matrix. Old fitted cross-prediction routes are intact.
-        if qualified(self) and getattr(self, '_cv_rbf_self_generation', None) != POLICY:
-            return False
         if self.exact_recovery != getattr(self, '_cv_exact_recovery', 'standard'):
             return False
         if self.affine_computation != getattr(self, '_cv_affine_computation', 'standard'):
@@ -759,20 +737,15 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             return False
         cached_policy = getattr(self, '_cv_kernel_computation', None)
         if requested == 'standard' and isinstance(self.kernel, str) and self.kernel == 'rbf':
-            guarded_cache = cached_policy in _GUARDED_RBF_MODES
             generation = getattr(self, '_cv_rbf_generation', None)
-            # A prior generation may contain unguarded geometry selected by
-            # error state or scalar type. New fitting rebuilds that preparation;
-            # already fitted v1 prediction retains its recorded policy.
-            if generation is not None and generation != ('relative_guard_v2', cached_policy):
+            if generation != ('owned_guarded_v1', cached_policy):
                 return False
-            if guarded_cache and generation is None:
-                return False
-            if generation is None and self._guarded_rbf_eligible():
-                # Unversioned old caches can contain the legacy geometry.
-                # Prediction of old fitted models remains legacy; new fitting
-                # rebuilds such a cache under the newly requested policy.
-                return False
+            if self._guarded_rbf_eligible():
+                if cached_policy not in OWNED_MODES:
+                    return False
+                if qualified(self) and (cached_policy != OWNED_NORM_FIRST
+                        or getattr(self, '_cv_rbf_self_generation', None) != POLICY):
+                    return False
             # An explicit cv_init owns its represented K. Later instrumentation
             # or an errstate change does not alter that matrix's construction;
             # its recorded policy remains paired with coefficients fitted to K.
@@ -811,7 +784,16 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         if hasattr(X, 'toarray') or hasattr(self._cv_X, 'toarray'):
             if not (hasattr(X, 'toarray') and hasattr(self._cv_X, 'toarray')):
                 return False
+            if _is_named_linear(self):
+                # Accumulation order follows stored coordinates. Represented
+                # feature equality alone can hide a different rounded Gram.
+                return (type(X) is type(self._cv_X) and X.format == 'csr'
+                        and np.array_equal(X.indptr, self._cv_X.indptr)
+                        and np.array_equal(X.indices, self._cv_X.indices)
+                        and np.array_equal(X.data, self._cv_X.data))
             return (X != self._cv_X).nnz == 0
+        if _is_named_linear(self) and X.strides != self._cv_X.strides:
+            return False
         return np.array_equal(X, self._cv_X)
 
     def _set_K_eig(self, X):
@@ -828,25 +810,31 @@ _ORIGINAL_KNOWN_PSD_KERNEL = KernGDWD._known_psd_kernel
 _ORIGINAL_FIT = KernGDWD.fit
 _ORIGINAL_CAPTURE_KERNEL_BASIS = KernGDWD._capture_kernel_basis
 _ORIGINAL_CV_CACHE_MATCHES = KernGDWD._cv_cache_matches
+_ORIGINAL_CV_INPUTS_MATCH = KernGDWD._cv_inputs_match
 _ORIGINAL_CV_INIT = KernGDWD.cv_init
+_ORIGINAL_SET_K_EIG = KernGDWD._set_K_eig
 _ORIGINAL_GUARDED_RBF_ELIGIBLE = KernGDWD._guarded_rbf_eligible
 _ORIGINAL_VALIDATE_OPTIONS = KernGDWD._validate_options
 _ORIGINAL_PREPARE_VALIDATION = KernGDWD._prepare_validation
 _ORIGINAL_SET_FIT_RESULT = KernGDWD._set_fit_result
+_ORIGINAL_PREDICTION_TAGS = KernGDWD.__sklearn_tags__
+_ORIGINAL_FITTED_CHECK = KernGDWD.__sklearn_is_fitted__
 
 
-def _linear_kernel_bindings():
+def _linear_kernel_bindings(*, snapshot=False):
     """Finite standard-linear construction boundary, not a library attestation."""
     import sklearn.metrics.pairwise as pairwise
     import sklearn.utils.extmath as extmath
     import sklearn.utils.validation as validation
     from . import kernel_utils as ku
+    from ._prediction_norms import _registered_sklearn_kernel
     return (
         (getattr(ku, 'pairwise_kernels', None), pairwise, 'pairwise_kernels'),
         (getattr(pairwise, 'pairwise_kernels', None), pairwise, 'pairwise_kernels'),
+        (getattr(pairwise, 'linear_kernel', None) if snapshot else _registered_sklearn_kernel('linear'),
+         pairwise, 'linear_kernel'),
         (getattr(pairwise, 'linear_kernel', None), pairwise, 'linear_kernel'),
         (getattr(pairwise, 'check_pairwise_arrays', None), pairwise, 'check_pairwise_arrays'),
-        (getattr(pairwise, '_parallel_pairwise', None), pairwise, '_parallel_pairwise'),
         (getattr(pairwise, 'safe_sparse_dot', None), extmath, 'safe_sparse_dot'),
         (getattr(extmath, 'safe_sparse_dot', None), extmath, 'safe_sparse_dot'),
         (getattr(pairwise, 'check_array', None), validation, 'check_array'),
@@ -854,50 +842,227 @@ def _linear_kernel_bindings():
     )
 
 
-def _linear_kernel_source_snapshot():
+def _unwrapped_linear_sources(bindings):
     from ._prediction_norms import _source_function
-    bindings = _linear_kernel_bindings()
-    # Decline ordinary pre-import wrappers, including functools.wraps wrappers.
-    # This is the same finite source-chain check used by prediction norm reuse.
     resolved = {}
-    qualified = all(_source_function(*item, _resolved=resolved) for item in bindings)
-    return bindings, qualified
+    # Only ordinary installed sources can use the identity shortcut. A
+    # forwarding function can retain its identity while its target changes.
+    return tuple(fn if _source_function(fn, module, name, _resolved=resolved) else None
+                 for fn, module, name in bindings)
 
 
-_LINEAR_KERNEL_BINDINGS, _LINEAR_KERNEL_SOURCES_OK = _linear_kernel_source_snapshot()
+def _linear_sources_ok(bindings, originals):
+    from ._prediction_norms import _source_function
+    resolved = {}
+    return all(fn is not None and (
+        fn is original or _source_function(
+            fn, module, name, _resolved=resolved, _allow_forward=True))
+        for (fn, module, name), original in zip(bindings, originals))
 
 
-def _linear_kernel_sources_unchanged():
-    import sklearn.metrics.pairwise as pairwise
-    registry = getattr(pairwise, 'PAIRWISE_KERNEL_FUNCTIONS', None)
-    return (_LINEAR_KERNEL_SOURCES_OK
-            and all(current[0] is original[0] for current, original in
-                    zip(_linear_kernel_bindings(), _LINEAR_KERNEL_BINDINGS))
-            and type(registry) is dict
-            and registry.get('linear') is _LINEAR_KERNEL_BINDINGS[2][0])
+# Snapshot expected definitions without invoking the live registry at import.
+_LINEAR_KERNEL_SOURCES = _unwrapped_linear_sources(_linear_kernel_bindings(snapshot=True))
 
 
-def _linear_feature_methods_unchanged(estimator):
-    """Finite construction/dispatch proof, checked before and after construction."""
-    if (type(estimator) is not _ORIGINAL_KERNGDWD_TYPE
-            or not _linear_kernel_sources_unchanged()):
-        return False
+def _bound_to(method, estimator, original):
+    return (getattr(method, '__func__', None) is original
+            and getattr(method, '__self__', None) is estimator)
+
+
+def _linear_estimator_methods_ok(estimator, *, allow_subclass=False):
     from .kernel_utils import (_ORIGINAL_COMPUTE_KERNEL,
                                _ORIGINAL_KERNEL_DECISION_PRODUCT,
                                _ORIGINAL_DECISION_FUNCTION)
-    return all(getattr(getattr(estimator, name), '__func__', None) is original
-               for name, original in (
-                   ('fit', _ORIGINAL_FIT),
-                   ('_compute_kernel', _ORIGINAL_COMPUTE_KERNEL),
-                   ('_compute_training_kernel', _ORIGINAL_TRAINING_KERNEL),
-                   ('_capture_kernel_basis', _ORIGINAL_CAPTURE_KERNEL_BASIS),
-                   ('_known_psd_kernel', _ORIGINAL_KNOWN_PSD_KERNEL),
-                   ('_cv_cache_matches', _ORIGINAL_CV_CACHE_MATCHES),
-                   ('_validate_options', _ORIGINAL_VALIDATE_OPTIONS),
-                   ('_prepare_validation', _ORIGINAL_PREPARE_VALIDATION),
-                   ('_set_fit_result', _ORIGINAL_SET_FIT_RESULT),
-                   ('_kernel_decision_product', _ORIGINAL_KERNEL_DECISION_PRODUCT),
-                   ('decision_function', _ORIGINAL_DECISION_FUNCTION)))
+    return (allow_subclass or type(estimator) is _ORIGINAL_KERNGDWD_TYPE) and all(
+        _bound_to(getattr(estimator, name), estimator, original)
+        for name, original in (
+            ('fit', _ORIGINAL_FIT),
+            ('_compute_kernel', _ORIGINAL_COMPUTE_KERNEL),
+            ('_compute_training_kernel', _ORIGINAL_TRAINING_KERNEL),
+            ('_capture_kernel_basis', _ORIGINAL_CAPTURE_KERNEL_BASIS),
+            ('_known_psd_kernel', _ORIGINAL_KNOWN_PSD_KERNEL),
+            ('_cv_cache_matches', _ORIGINAL_CV_CACHE_MATCHES),
+            ('_cv_inputs_match', _ORIGINAL_CV_INPUTS_MATCH),
+            ('_validate_options', _ORIGINAL_VALIDATE_OPTIONS),
+            ('_prepare_validation', _ORIGINAL_PREPARE_VALIDATION),
+            ('_set_fit_result', _ORIGINAL_SET_FIT_RESULT),
+            ('_kernel_decision_product', _ORIGINAL_KERNEL_DECISION_PRODUCT),
+            ('decision_function', _ORIGINAL_DECISION_FUNCTION)))
+
+
+def _linear_construction_route(estimator):
+    """Finite construction/dispatch proof, checked before and after construction."""
+    if (type(estimator.kernel) is not str or estimator.kernel != 'linear'
+            or not (estimator.kernel_kws is None
+                    or (type(estimator.kernel_kws) is dict and not estimator.kernel_kws))
+            or not _linear_estimator_methods_ok(estimator)):
+        return None
+    if _standard_linear_dispatch(None):
+        return 'standard'
+    # The estimator owns this construction. An unfamiliar dependency binding
+    # can still produce the exact represented training operator.
+    return 'verify_gram'
+
+
+def _standard_linear_dispatch(n_jobs, forwarded=()):
+    from ._prediction_norms import _sklearn_dispatch_helper_ok
+    bindings = _linear_kernel_bindings()
+    return (_linear_sources_ok(bindings, _LINEAR_KERNEL_SOURCES)
+            and _sklearn_dispatch_helper_ok(bindings[0][0], 'linear', n_jobs=n_jobs, forwarded=forwarded))
+
+
+def _linear_effective_jobs(request):
+    # Use joblib's public count even for a third-party backend. It records
+    # scheduling only; qualifying the evaluator is a separate check.
+    from joblib import effective_n_jobs
+    from .kernel_utils import _kernel_job_request
+    return int(effective_n_jobs(_kernel_job_request(request)))
+
+
+def _linear_fit_context(estimator):
+    if not _linear_estimator_methods_ok(estimator, allow_subclass=True):
+        return None
+    kws = estimator.kernel_kws_
+    if kws is not None:
+        # An OrderedDict can shadow get/keys on the instance. Its reported
+        # settings need not be the keywords passed to sklearn by **kws.
+        if type(kws) is OrderedDict:
+            if vars(kws):
+                return None
+        elif type(kws) is not dict:
+            return None
+        if any(type(key) is not str for key in kws):
+            return None
+    kws = kws or {}
+    request = kws.get('n_jobs')
+    if request is not None and (not isinstance(request, Integral) or request == 0):
+        # Leave parameter validation to the selected evaluator.
+        return None
+    jobs = _linear_effective_jobs(request)
+    filter_params = kws.get('filter_params', False)
+    if type(filter_params) not in (bool, np.bool_):
+        return jobs, False
+    _, forwarded = _linear_forwarded_keywords(kws)
+    if forwarded is None:
+        # An unfamiliar filter leaves the fit-time count known. Keep using the
+        # public evaluator at that count and decline an unverified transition.
+        return jobs, False
+    ordinary = all(key == 'dense_output' and type(kws[key]) in (bool, np.bool_) for key in forwarded)
+    standard = ordinary and _standard_linear_dispatch(request, forwarded)
+    if filter_params and any(key not in ('filter_params', 'n_jobs') for key in kws):
+        # Save both the accepted and the discarded keyword bindings by keeping
+        # the effective set alongside the estimator's complete fitted options.
+        return jobs, standard, frozenset(forwarded)
+    return jobs, standard
+
+
+def _linear_forwarded_keywords(kws, *, legacy=False):
+    if not kws:
+        return True, ()
+    keys = kws.keys() - {'filter_params', 'n_jobs'}
+    if kws.get('filter_params', False):
+        from ._prediction_norms import _linear_filter_keywords
+        from .kernel_utils import pairwise_kernels
+        return _linear_filter_keywords(pairwise_kernels, keys, legacy=legacy)
+    return True, keys
+
+
+def _linear_prediction_kernel(estimator):
+    """Choose the fitted named-linear evaluator within the query's job budget."""
+    fit_jobs, standard, *filtered = estimator._linear_kernel_context_
+    kws = estimator.kernel_kws_ or {}
+    request = kws.get('n_jobs')
+    jobs = _linear_effective_jobs(request)
+    if jobs == fit_jobs and not filtered:
+        return None
+    if not _linear_estimator_methods_ok(estimator, allow_subclass=True):
+        return None
+    # Two-field fitted states predate saved bindings. Keep their narrower
+    # filtering qualification when a different worker count is requested.
+    selector_known, live = (_linear_forwarded_keywords(kws, legacy=not filtered)
+                            if standard or filtered else (False, None))
+    forwarded = filtered[0] if filtered else live
+    replay_filter = bool(filtered and forwarded != live)
+    if jobs == fit_jobs:
+        if not replay_filter:
+            return None
+        # A custom fit retains its evaluator at this count. For a previously
+        # standard executor, check that its current writer can bind the saved
+        # keywords. A custom registered evaluator still receives those keys.
+        from .kernel_utils import pairwise_kernels
+        from ._prediction_norms import _sklearn_dispatch_helper_ok
+        current_ok = ((not standard and selector_known) or _sklearn_dispatch_helper_ok(
+            pairwise_kernels, 'linear', n_jobs=request, forwarded=forwarded))
+    else:
+        current_ok = standard and forwarded is not None and _standard_linear_dispatch(request, forwarded)
+        if current_ok and not replay_filter:
+            return None
+    if not current_ok:
+        if (standard and forwarded is not None and fit_jobs < jobs
+                and _standard_linear_dispatch(fit_jobs, forwarded)):
+            request = fit_jobs
+        elif standard and replay_filter and jobs > 1 and _standard_linear_dispatch(1, forwarded):
+            request = 1
+        elif jobs == fit_jobs:
+            raise ValueError('Cannot verify the fitted named linear keyword bindings. '
+                             'Refit with the intended matrix-level callable kernel.')
+        else:
+            raise ValueError(
+                f'Cannot verify the fitted named linear kernel after the effective job count '
+                f'changed from {fit_jobs} to {jobs}. Predict with the fitted job count, '
+                'or refit with the intended matrix-level callable kernel.')
+
+    from .kernel_utils import _named_kernel_options, pairwise_kernels
+    if replay_filter:
+        # Python passes **kwargs in insertion order, including to a custom kernel.
+        options = {key: value for key, value in kws.items() if key in forwarded}
+        options.update(filter_params=False, n_jobs=request)
+    else:
+        options = dict(kws, n_jobs=request)
+    def compute(query):
+        return pairwise_kernels(X=estimator._Xfit, Y=query,
+                                metric='linear', **_named_kernel_options(**options))
+
+    return compute
+
+
+def _standard_linear_cache_jobs(estimator):
+    if (_linear_construction_route(estimator) == 'standard'
+            and _bound_to(estimator.cv_init, estimator, _ORIGINAL_CV_INIT)
+            and _bound_to(estimator._set_K_eig, estimator, _ORIGINAL_SET_K_EIG)):
+        # Parallel sklearn construction partitions the matrix into different
+        # products. Even a standard dispatch can round those blocks differently.
+        from sklearn.metrics import pairwise
+        from ._named_executor import _effective_jobs
+        jobs = _effective_jobs(vars(pairwise))
+        if jobs > 0:
+            return jobs
+    return None
+
+
+def _linear_cache_needs_comparison(estimator):
+    prepared_jobs = getattr(estimator, '_cv_linear_jobs', None)
+    return (_is_named_linear(estimator)
+            and (prepared_jobs is None or prepared_jobs != _standard_linear_cache_jobs(estimator)))
+
+
+def _is_named_linear(estimator):
+    return (isinstance(estimator.kernel, str) and not callable(estimator.kernel)
+            and estimator.kernel == 'linear')
+
+
+def _matches_linear_gram(X, K):
+    """Check this training operator only; prediction retains its own evaluator."""
+    # Changing the GEMM shape can change rounding. Reconstruct the complete
+    # dense self-product once, then compare every entry in bounded blocks.
+    rows = max(1, (1024 * 1024) // len(X))
+    with np.errstate(all='ignore'):
+        standard = X @ X.T
+    for start in range(0, len(X), rows):
+        block = slice(start, start + rows)
+        if not np.array_equal(K[block], standard[block]):
+            return False
+    return True
 
 
 def _direct_prediction_kernel(estimator):
@@ -954,11 +1119,15 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
     kernel_kws_vals: list of dicts
         The kernel parameters to validate over.
 
+    prediction_jobs : {1, 2}, default=1
+        Passed to each candidate and the final estimator. Predictions after
+        fitting use the wrapper's current setting or the per-call override.
+
     rbf_computation : {'standard', 'direct'}, default='standard'
         Forwarded to every candidate and the final refit. Direct requires named
         RBF in Schur mode with gamma-only kernel keywords; see KernGDWD for
-        numerical compatibility and cost limits. Standard preserves existing
-        construction behavior.
+        numerical compatibility and cost limits. Standard uses the same
+        guarded Gaussian construction as KernGDWD.
 
     affine_computation : {'standard', 'joint'}, default='joint'
         Forwarded to every candidate and the final refit. Joint is the default
@@ -1029,7 +1198,8 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
                  patience=3, min_delta=0., check_interval=1, callback=None,
                  prediction_batch_size=None, acceleration='auto',
                  residual_check_order='auto', rbf_computation='standard',
-                 affine_computation='joint', exact_recovery='standard', linear_action='factor'):
+                 affine_computation='joint', exact_recovery='standard', linear_action='factor',
+                 prediction_jobs=1):
 
         self.lambd_vals = lambd_vals
         self.acceleration = acceleration
@@ -1056,6 +1226,7 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
         self.check_interval = check_interval
         self.callback = callback
         self.prediction_batch_size = prediction_batch_size
+        self.prediction_jobs = prediction_jobs
 
     def set_params(self, **params):
         """Validate parameter names before delegating supported updates."""
@@ -1084,6 +1255,7 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
         _validate_rbf_computation(self)
         _validate_affine_computation(self)
         _validate_exact_recovery(self)
+        _validate_prediction_jobs(self.prediction_jobs)
         validate_linear_action(self.linear_action, backend=self.backend)
         _validate_residual_check_order(self)
         if self.stopping == 'validation':
@@ -1095,8 +1267,10 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
                          dtype='numeric')
 
         self.classes_ = _sorted_class_labels(y)
-        if len(self.classes_) != 2:
-            raise ValueError('KernGDWDCV requires exactly two classes.')
+        classes = self.classes_
+        class_count = len(classes)
+        if class_count != 2:
+            raise _binary_class_error('KernGDWDCV', classes, class_count)
         self.n_features_in_ = X.shape[1]
 
         # run cross validation
@@ -1111,6 +1285,7 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
                                tol=self.tol, patience=self.patience, min_delta=self.min_delta,
                                check_interval=self.check_interval, callback=self.callback,
                                prediction_batch_size=self.prediction_batch_size,
+                               prediction_jobs=self.prediction_jobs,
                                acceleration=self.acceleration,
                                residual_check_order=self.residual_check_order,
                                rbf_computation=self.rbf_computation,
@@ -1144,15 +1319,25 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
 
         return self
 
-    def decision_function(self, X, *, prediction_batch_size=_PREDICTION_BATCH_DEFAULT):
-        """Score with the wrapper's current batch limit, or a per-call override."""
+    def decision_function(self, X, *, prediction_batch_size=_PREDICTION_BATCH_DEFAULT,
+                          prediction_jobs=_PREDICTION_JOBS_DEFAULT):
+        """Score with the wrapper's current batch and worker limits, or per-call overrides."""
         from sklearn.utils.validation import check_is_fitted
         check_is_fitted(self, 'best_estimator_')
         batch_size = (getattr(self, 'prediction_batch_size', None)
                       if prediction_batch_size is _PREDICTION_BATCH_DEFAULT
                       else prediction_batch_size)
-        return self.best_estimator_.decision_function(
-            X, prediction_batch_size=batch_size)
+        jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
+        score = self.best_estimator_.decision_function
+        if type(score) is not MethodType or score.__func__ is not _ORIGINAL_DECISION_FUNCTION:
+            from .prediction import single_worker_prediction
+            _validate_prediction_jobs(jobs)
+            with single_worker_prediction():
+                return score(X, prediction_batch_size=batch_size)
+        return score(X, prediction_batch_size=batch_size, prediction_jobs=jobs)
+
+
+_ORIGINAL_CV_DECISION_FUNCTION = KernGDWDCV.decision_function
 
 
 def solve_gen_kern_dwd(K, y, lambd, q=1,

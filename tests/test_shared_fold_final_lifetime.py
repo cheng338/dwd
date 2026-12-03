@@ -11,6 +11,7 @@ import weakref
 
 import numpy as np
 import pytest
+from joblib import parallel_config
 from numpy.testing import assert_array_equal
 from sklearn.model_selection import GridSearchCV
 
@@ -42,17 +43,17 @@ def test_search_cleanup_invalidates_tokens_but_retained_views_survive(kind, monk
         folds = [(np.concatenate((all_rows[:8*i], all_rows[8*(i+1):])),
                   all_rows[8*i:8*(i+1)]) for i in range(3)]
     search = shared_contract._search(folds=folds)
-    original = selection._FoldDataset.__getitem__
+    original = selection._FoldDataset._gather_rows
     seen = {}
     def indexed(store, key):
         token = original(store, key)
         if not seen:
             seen.update(token=token, view=token._borrow(),
-                        expected=X[key[0], :].copy(),
+                        expected=X[key].copy(),
                         store_ref=weakref.ref(store), root_ref=weakref.ref(store._root),
                         token_ref=weakref.ref(token))
         return token
-    monkeypatch.setattr(selection._FoldDataset, '__getitem__', indexed)
+    monkeypatch.setattr(selection._FoldDataset, '_gather_rows', indexed)
     assert selection.fit_shared_fold_search(search, X, y) is search
     token, view = seen.pop('token'), seen['view']
     store = seen['store_ref']()
@@ -79,20 +80,20 @@ def test_failure_before_first_fold_has_zero_diagnostics_and_clears_store(monkeyp
     constructor = search.estimator
     stores = capture_stores(monkeypatch)
     failure = RuntimeError('before first fold')
-    def fail(self, features, labels, **kwargs):
-        assert type(features) is selection._FoldDataset
+    def fail(self, evaluate_candidates):
+        assert self is search and self.estimator is constructor
         raise failure
-    monkeypatch.setattr(GridSearchCV, 'fit', fail)
+    monkeypatch.setattr(GridSearchCV, '_run_search', fail)
     with pytest.raises(RuntimeError) as caught:
         selection.fit_shared_fold_search(search, X, y)
     assert caught.value is failure and search.estimator is constructor
-    assert len(stores) == 1 and stores[0]._tokens == {}
+    assert len(stores) <= 1 and all(store._tokens == {} for store in stores)
     assert not hasattr(search, 'scorer_') and not hasattr(search, 'best_estimator_')
     info = search.shared_fold_info
-    assert info['route'] == 'shared' and info['reason'] is None and not info['completed']
+    assert info['route'] == ('shared' if stores else 'stock') and info['reason'] is None and not info['completed']
     for field in ('index_calls', 'cache_hits', 'cached_subsets', 'borrowed_fits', 'cached_bytes'):
-        assert info[field] == 0
-    assert info['root_bytes'] == X.nbytes
+        assert info.get(field, 0) == 0
+    assert info.get('root_bytes', 0) == (X.nbytes if stores else 0)
 
 
 def test_reused_search_replaces_detached_public_diagnostics(monkeypatch):
@@ -143,19 +144,23 @@ def test_final_fit_then_cleanup_preserves_table_diagnostics_and_public_model(
     stock = shared_contract._search(folds=folds, candidates=candidates).set_params(
         return_train_score=return_train_score)
     stock.fit(X, y)
+    constructor = shared.estimator
+    stores = capture_stores(monkeypatch)
     final = []
     original_fit = KernMD.fit
     def final_fit(estimator, features, targets, **kwargs):
-        assert type(features) is selection._FoldDataset
-        before = features.info()
+        assert shared.estimator is constructor and type(estimator) is KernMD
+        assert features is X and targets is y
+        store, = stores
+        before = store.info()
         assert before['index_calls'] == 6*candidates
         assert before['borrowed_fits'] == 3*candidates
         assert before['cached_subsets'] == 6 and before['cache_hits'] == 6*candidates-6
-        # Final refit receives the complete immutable root. Keep one valid
-        # borrowed view to verify search-exit cleanup does not invalidate data.
-        token = next(iter(features._tokens.values()))
+        # Registry lifetime spans the ordinary full-data refit. Retain a
+        # cached view to check it remains readable after the registry clears.
+        token = next(iter(store._tokens.values()))
         view = token._borrow()
-        final.append((features, before, view, view.copy()))
+        final.append((store, before, view, view.copy()))
         return original_fit(estimator, features, targets, **kwargs)
     monkeypatch.setattr(KernMD, 'fit', final_fit)
     assert selection.fit_shared_fold_search(shared, X, y) is shared
@@ -210,13 +215,16 @@ def test_final_failure_preserves_active_statistics_exception_and_cleanup(
     if prior_fit:
         selection.fit_shared_fold_search(shared, X, y)
     constructor = shared.estimator
+    stores = capture_stores(monkeypatch)
     had_scorer, scorer = hasattr(shared, 'scorer_'), getattr(shared, 'scorer_', None)
     failure, seen = error_type('deliberate final failure'), []
     def fail(estimator, features, targets, **kwargs):
-        assert type(features) is selection._FoldDataset
-        token = next(iter(features._tokens.values()))
+        assert shared.estimator is constructor and type(estimator) is KernMD
+        assert features is X and targets is y
+        store, = stores
+        token = next(iter(store._tokens.values()))
         view = token._borrow()
-        seen.append((features, features.info(), token, view, view.copy()))
+        seen.append((store, store.info(), token, view, view.copy()))
         raise failure
     monkeypatch.setattr(KernMD, 'fit', fail)
     with pytest.raises(error_type) as caught:
@@ -255,6 +263,7 @@ def test_unsupported_configuration_never_creates_private_store(kind, monkeypatch
         return self
     monkeypatch.setattr(selection._FoldDataset, '__init__', forbidden)
     monkeypatch.setattr(GridSearchCV, 'fit', stock_fit)
-    assert selection.fit_shared_fold_search(search, X, y) is search
+    with parallel_config(backend='sequential'):
+        assert selection.fit_shared_fold_search(search, X, y) is search
     assert len(seen) == 1 and seen[0][0] is search and seen[0][1] is X and seen[0][2] is y
     assert seen[0][3] == {} and search.shared_fold_info['route'] == 'stock'

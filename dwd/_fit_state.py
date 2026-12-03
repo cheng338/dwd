@@ -9,7 +9,7 @@ def _clear_fitted_state(estimator):
     # and remain reusable across tuning-path fits, including after a failure.
     for name in tuple(vars(estimator)):
         if ((name.endswith('_') and not name.startswith('_'))
-                or name == '_Xfit'):
+                or name in ('_Xfit', '_linear_kernel_context_')):
             delattr(estimator, name)
 
 

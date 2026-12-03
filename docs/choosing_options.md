@@ -111,7 +111,7 @@ They have distinct preparation, arithmetic and recovery behavior. Do not equate
 `implicit_P=False` with kernel `linear_action='inverse'`: the current built-in
 explicit linear route uses a checked factor rather than requiring a public dense
 inverse. Kernel `implicit_P` has been removed. See
-[linear classifiers](../README.md#linear-classifiers-and-socp).
+[linear feature-space preparation](linear_resources.md#feature-space-preparation).
 
 Neither setting avoids dense feature-square preparation for sparse inputs. With
 `p` features, a single float64 augmented matrix uses `8 * (p + 1)**2` bytes,
@@ -184,8 +184,14 @@ See [direct RBF](kernel_dwd.md#optional-direct-rbf-computation),
   Include setup and validation in the workload cost, and reuse
   only the exact geometry, row/feature order and preprocessing. Do not slice a
   full-data eigenbasis into fold eigenpairs or use it to leak validation data.
-  Cloning does not transfer hidden caches; kernel `cv_init` invalidates the
-  previous predictor. See [preparation and consistency checks](kernel_dwd.md#kernels-batching-and-caches).
+  Cloning discards private caches. Kernel `cv_init` invalidates the previous
+  predictor. Pickling an estimator
+  after explicit preparation saves its retained inputs and any cached Gram
+  matrix or eigensystem, which can make the file much larger. Loading restores
+  that preparation for compatible fits. `GenDWDCV` and `KernGDWDCV` refit a
+  fresh `best_estimator_` on all training rows, so fold caches are absent from
+  the saved winner. A fitted feature-kernel model still keeps its training
+  basis for prediction. See [preparation and consistency checks](kernel_dwd.md#kernels-batching-and-caches).
 - **Shared feature folds:** choose `fit_shared_fold_search` for an eligible serial
   `KernMD` grid where repeated wide-feature copying is a measured cost. Within
   the explicit helper, exact contiguous row selections automatically share a
@@ -212,6 +218,62 @@ See [direct RBF](kernel_dwd.md#optional-direct-rbf-computation),
   results were resumed. The example times full-data scaling and the fresh
   refit using one estimator worker and one native thread. Use
   `cv_native_threads` and `jobs` to allocate the CV phase.
+
+## Explicit parameter search
+
+The built-in CV wrappers use immutable default penalty/exponent tuples with
+the same 50 combinations as before. Replace grids through the constructor or
+`set_params`; explicit NumPy arrays remain supported. See
+[default CV grids](kernel_dwd.md#default-cv-grids-and-display) and the
+separate [scikit-learn HTML display note](dependency_display.md).
+
+For a binary training set `X_train, y_train`, fit preprocessing within each fold. Gamma remains an entry in
+`kernel_kws`, so tune whole dictionaries rather than `kernel_kws__gamma`:
+
+```python
+from dwd.gen_kern_dwd import KernGDWD
+from joblib import effective_n_jobs, parallel_config
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from threadpoolctl import threadpool_limits
+
+pipeline = make_pipeline(StandardScaler(), KernGDWD())
+search = GridSearchCV(
+    pipeline,
+    {'kerngdwd__lambd': [.01, .1],
+     'kerngdwd__kernel': ['rbf'],
+     'kerngdwd__kernel_kws': [{'gamma': .1}, {'gamma': 1.0}]},
+    cv=3, n_jobs=effective_n_jobs(None), scoring='accuracy', error_score='raise',
+)
+# Keep the selected model's timed refit serial. The search retains its CV worker count.
+with parallel_config(n_jobs=1), threadpool_limits(limits=1):
+    search.fit(X_train, y_train)
+selected_model = search.best_estimator_
+```
+
+`KernGDWD.fit` does not split validation data or launch a search. The optional
+`KernGDWDCV` wrapper and `run_cv` provide explicit standalone tuning with
+fold-specific kernel caching. By default, CV caches the training kernel;
+explicit spectral or L-BFGS CV also caches validated eigenpairs. Corrected cache comparison uses
+the same promoted float64 features as fitting, so float32 input can reuse a fold's
+preparation across lambda values. Generic GridSearchCV clones estimators and does
+not automatically share that cache. An external ensemble or support-selection
+method should cross-validate its complete training procedure and final predictor.
+
+For fixed-grid binary kernel DWD tuning with interruption recovery, use the
+[resumable CV example](resumable_cv.md). It saves completed candidate/fold
+evaluations and optionally runs folds in parallel while retaining preparation
+reuse within each fold. Its report identifies the best candidate among those
+supplied, with exact ties, score gaps and numeric parameter positions within
+matching conditional slices. It does not automatically extend or refine the
+grid. The existing `run_cv` API and first-maximum selection rule are unchanged.
+
+For serial `KernMD` searches that reuse feature folds, see
+[shared feature folds](shared_fold_search.md#when-to-use-it). The
+[process-parallel fallback](shared_fold_search.md#process-parallel-fallback)
+explains which mapped inputs and fold selectors are supported and when to
+make owning copies before fitting.
 
 ## Optional conic models
 
@@ -242,15 +304,26 @@ refusals and measured fit costs, see
 [conic persistence](fitting_and_conic_persistence.md#conic-problems-and-persistence).
 
 For SOCP `DWD` only, `C='auto'` selects the documented distance-based heuristic
-`100 / d**2`, where `d` is the median **between-class** training distance. Use it
+`100 / d**2`, where `d` is the exact median **between-class** training distance. Use it
 when that scale-based starting rule is appropriate and an explicitly tuned `C`
 has not been selected. It is not a validation search or an optimality guarantee.
 It depends on feature scaling, requires a positive finite median, and constructs
-the cross-class distance array, whose size is the product of the two class
-counts. On larger data, account for that work before choosing it. Compare the
-heuristic with explicit `C` values using training-only validation; compute it
-inside each training fold. The default remains `C=1.0`, and the SVM class does
-not accept this `'auto'` policy. See [conic examples](../README.md#linear-classifiers-and-socp).
+one dense matrix with an entry per cross-class pair, even for sparse inputs.
+With 50,000 observations per class, the distances alone occupy 20 GB in
+float64 (2.5 billion entries at 8 bytes each). Median selection reuses that
+buffer. An explicit positive `C` skips the distance calculation. Compare the
+heuristic with explicit values using training-only validation, computing the
+heuristic inside each training fold. The default remains `C=1.0`, and the SVM
+class does not accept this `'auto'` policy. With the `socp` extra installed and binary
+training data in `X_train, y_train`, inspect the selected penalty and solver
+status after fitting.
+
+```python
+from dwd.socp_dwd import DWD
+
+linear_socp = DWD(C='auto').fit(X_train, y_train)
+print(linear_socp.C_, linear_socp.problem_.status)
+```
 
 ## Diagnostics and native execution
 

@@ -10,7 +10,7 @@ import numpy as np
 
 from . import _compiled_residual
 from . import _compensated_residual as _arithmetic
-from ._compiled_scores import _array, _supported
+from ._compiled_scores import _WIDE_SCORER, _array, _supported, _try_wide_rows, pair_worker_plan
 
 
 _PRODUCTS = _arithmetic._products
@@ -80,11 +80,27 @@ def try_expanded_dense_rows(K, alpha, b, indices, split_alpha, result, exact_use
         return None
     width = len(alpha)
     capacity = min(scores._TILE_MAX_ROWS, max(1, scores._TILE_BYTES // (128 * width)))
+    pairs = capacity == 2 and 2731 <= width <= 4096 and 256 <= len(indices) <= width
+    scorer = _WIDE_SCORER
+    staged = False
+    if (batch_enabled is True and (pairs or (width > 4096 and capacity == 1))
+            and scorer is not None and _try_wide_rows is scorer[0]):
+        if pairs:
+            workers = pair_worker_plan(scorer, scores, K, alpha, indices, result, split_alpha, exact_used)
+            if workers is None:
+                # Discovery changed the inputs or arithmetic required by this facade.
+                return None
+            if workers >= 1 and _try_wide_rows is scorer[0] and _WIDE_SCORER is scorer:
+                staged = scorer[0](scores, entry, K, alpha, indices, split_alpha, result, b, exact_used,
+                                        pair_workers=workers)
+        elif scorer[0].__code__ is scorer[1] and scorer[0](scores, entry, K, alpha, indices, split_alpha, result, b, exact_used):
+            return batch_enabled
     scratch_tile = scratch_output = scratch_exact = tile = output = exact = None
     try:
         for start in range(0, len(indices), capacity):
             selected = indices[start:start + capacity]
             if len(selected) == 1:
+                staged = False
                 scratch_tile = scratch_output = scratch_exact = tile = output = exact = None
                 index = int(selected[0])
                 result[index], exact_used[index] = scores._expanded_row(
@@ -92,20 +108,26 @@ def try_expanded_dense_rows(K, alpha, b, indices, split_alpha, result, exact_use
                 continue
             refused = False
             try:
-                if scratch_tile is None:
-                    rows = min(capacity, len(indices))
-                    scratch_tile = np.empty((rows, width), dtype=np.float64)
-                    scratch_output = np.empty(rows, dtype=np.float64)
-                    scratch_exact = np.empty(rows, dtype=bool)
-                tile = scratch_tile[:len(selected)]
-                output = scratch_output[:len(selected)]
-                exact = scratch_exact[:len(selected)]
-                if type(selected) is range and selected.step == 1:
-                    np.copyto(tile, K[selected.start:selected.stop])
+                if staged is not False:
+                    output = staged[start:start + len(selected)]
+                    if scratch_exact is None:
+                        scratch_exact = np.empty(2, dtype=bool)
+                    exact = scratch_exact
                 else:
-                    for local, index in enumerate(selected):
-                        np.copyto(tile[local], K[int(index)])
-                refused = bool(entry(tile, alpha, *split_alpha, output, b))
+                    if scratch_tile is None:
+                        rows = min(capacity, len(indices))
+                        scratch_tile = np.empty((rows, width), dtype=np.float64)
+                        scratch_output = np.empty(rows, dtype=np.float64)
+                        scratch_exact = np.empty(rows, dtype=bool)
+                    tile = scratch_tile[:len(selected)]
+                    output = scratch_output[:len(selected)]
+                    exact = scratch_exact[:len(selected)]
+                    if type(selected) is range and selected.step == 1:
+                        np.copyto(tile, K[selected.start:selected.stop])
+                    else:
+                        for local, index in enumerate(selected):
+                            np.copyto(tile[local], K[int(index)])
+                    refused = bool(entry(tile, alpha, *split_alpha, output, b))
             except (MemoryError, FloatingPointError, OverflowError):
                 refused = True
             if not refused:
@@ -125,6 +147,7 @@ def try_expanded_dense_rows(K, alpha, b, indices, split_alpha, result, exact_use
                 return None
         return batch_enabled
     finally:
+        staged = False
         scratch_tile = scratch_output = scratch_exact = tile = output = exact = None
 
 

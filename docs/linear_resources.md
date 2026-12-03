@@ -58,6 +58,10 @@ cache memory or change ordinary implicit preparation. If the estimator is later
 switched back to implicit fitting, existing geometry and input-identity checks
 still govern reuse.
 
+Pickling an explicitly prepared implicit `GenDWD` includes the feature copy
+and eigensystem. Loading restores both for compatible fits. The ordinary
+`GenDWDCV.best_estimator_` is a fresh full-data refit without the fold cache.
+
 `GenDWDCV` uses the fold-preparation machinery across candidates. Implicit reuse
 can avoid repeated eigendecomposition; skipping unused explicit preparation
 avoids an additional eigensystem, but neither change removes the fit's dense
@@ -76,6 +80,20 @@ The bounded exact-arithmetic recovery for particular implicit preparation
 failures is restricted to small dense inputs. It is not a general sparse or
 high-dimensional alternative. Neither adding a ridge nor substituting a
 minimum-norm solution is an automatic response to a refused fit.
+
+Both linear routes promote features to float64 before computing gradients,
+objectives and calls to custom numerical hooks. For a positive represented
+shift, the built-in dense float64 implicit route can recover from a nonpositive
+shifted spectrum or an invalid free-intercept correction denominator. It
+verifies nearest-even rounded updates against the represented system using
+bounded rational arithmetic, up to 16 features and 65,536 entries. For
+admission and costs see [positive-shift recovery](../VALIDATION.md#bounded-exact-linear-recovery-in-local-source)
+and [zero-shift rank checks](../VALIDATION.md#zero-shift-linear-rank-admission-in-local-source).
+
+Eligible linear paths reuse the current gradient for the next MM update under
+`stopping='optimality'` and recompute diagnostics at the returned model.
+Custom hooks, other gradient dtypes and active NumPy `call` or `log` error
+handlers use the earlier calculation. See [linear-gradient reuse](../VALIDATION.md#linear-gradient-reuse-in-local-source).
 
 ## An existing sample-space alternative
 
@@ -119,7 +137,7 @@ or the whole CV search in any cost comparison. Validate the formulation on
 the ordinary and difficult cases relevant to the intended workload.
 
 See [linear solver choices](choosing_options.md#linear-dwd),
-[linear classifiers and SOCP](../README.md#linear-classifiers-and-socp), and
+[optional conic models](choosing_options.md#optional-conic-models), and
 [kernel numerical scope](kernel_dwd.md#numerical-scope). The SOCP classifier is
 a distinct formulation with its own parameterization and solver dependencies;
 it is not an automatic replacement for generalized linear DWD.

@@ -157,7 +157,7 @@ def _numpy_entry(entry):
                    (function.__name__, function.__qualname__, function.__module__)):
             return False
     elif kind is types.FunctionType or kind is _DISPATCHER:
-        body = function if kind is types.FunctionType else function.__wrapped__
+        body = function if kind is types.FunctionType else getattr(function, '__wrapped__', None)
         if (type(body) is not types.FunctionType
                 or type(body.__globals__.get('__name__')) is not str
                 or not all(type(value) is str for value in

@@ -21,6 +21,7 @@ import sys
 import threading
 import types
 import uuid
+import warnings
 
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -567,6 +568,42 @@ def _accelerator_identity(accelerator, native_supported, files, package_root):
     return identity
 
 
+def _warning_error_policy():
+    """Identify ordered filters that can turn a warning into a fit failure."""
+    get_filters = getattr(warnings, '_get_filters', None)
+    if get_filters is None and getattr(sys.flags, 'context_aware_warnings', False):
+        raise CheckpointError('Checkpointed CV cannot identify context-local warning filters')
+    filters = tuple(get_filters() if get_filters is not None else warnings.filters)
+    default_error = warnings.defaultaction == 'error'
+    if not default_error:
+        # Rules below the last error rule can only select other reporting actions.
+        end = next((i for i in range(len(filters), 0, -1) if filters[i - 1][0] == 'error'), 0)
+        if not end:
+            return None
+        filters = filters[:end]
+
+    def pattern_key(pattern):
+        if pattern is None or type(pattern) is str:
+            return pattern
+        if type(pattern) is re.Pattern and type(pattern.pattern) is str:
+            return [pattern.pattern, pattern.flags]
+        raise CheckpointError('Checkpointed CV cannot identify a custom warning filter pattern')
+
+    rules = []
+    for action, message, category, module, line in filters:
+        if type(category) is not type or not issubclass(category, Warning):
+            raise CheckpointError('Checkpointed CV cannot identify a custom warning category')
+        qualified = category.__qualname__
+        owner = sys.modules.get(category.__module__)
+        for name in qualified.split('.'):
+            owner = vars(owner).get(name) if hasattr(owner, '__dict__') else None
+        if owner is not category:
+            raise CheckpointError('Checkpointed CV requires importable warning categories')
+        rules.append([action == 'error', pattern_key(message), category.__module__, qualified,
+                      pattern_key(module), line])
+    return {'default_error': default_error, 'rules': rules}
+
+
 def runtime_fingerprint(*, check_inventory=True, expected_native_threads=1):
     """Hash once, check complete inventory per stage and core/native guards per fit.
 
@@ -580,6 +617,9 @@ def runtime_fingerprint(*, check_inventory=True, expected_native_threads=1):
     global _RUNTIME_FILES, _RUNTIME_PACKAGE_FILES, _RUNTIME_PACKAGES, _RUNTIME_MODULES
     global _RUNTIME_DIGEST, _RUNTIME_NATIVE, _RUNTIME_ACCELERATOR
     global _RUNTIME_CONTROLLER, _RUNTIME_MODULE_COUNT, _RUNTIME_ACCELERATOR_IDENTITY
+    error_modes = np.geterr()
+    if np.geterrcall() is not None and any(mode in ('call', 'log') for mode in error_modes.values()):
+        raise CheckpointError('Checkpointed CV cannot replay an active NumPy error handler')
     if (isinstance(expected_native_threads, (bool, np.bool_))
             or not isinstance(expected_native_threads, Integral)
             or expected_native_threads < 1):
@@ -665,9 +705,11 @@ def runtime_fingerprint(*, check_inventory=True, expected_native_threads=1):
         _RUNTIME_DIGEST = digest(files)
     elif inventory != _RUNTIME_FILES:
         raise CheckpointError('Loaded runtime inventory changed in this process; restart before resuming')
-    return {'python': sys.version, 'implementation': platform.python_implementation(),
+    warning_policy = _warning_error_policy()
+    return {**({'warning_error_policy': warning_policy} if warning_policy is not None else {}),
+            'python': sys.version, 'implementation': platform.python_implementation(),
             'machine': platform.machine(), 'packages': packages,
-            'accelerator': dict(_RUNTIME_ACCELERATOR_IDENTITY),
+            'accelerator': dict(_RUNTIME_ACCELERATOR_IDENTITY), 'numpy_error_modes': error_modes,
             'files_sha256': _RUNTIME_DIGEST, 'file_count': len(files),
             'native_pools': sorted(pools, key=lambda row: row['filepath'])}
 

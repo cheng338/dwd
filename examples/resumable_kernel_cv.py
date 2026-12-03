@@ -6,7 +6,7 @@ maximum selection, using exact accuracy counts. Only named feature kernels and a
 scope. Completed receipts contain scores and diagnostics, never fitted models.
 """
 from concurrent.futures import Future, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import copy, deepcopy
 from decimal import Decimal
 from functools import partial
@@ -23,9 +23,10 @@ import warnings
 import numpy as np
 from joblib import Parallel, delayed, effective_n_jobs, parallel_config
 from joblib.externals.loky import ProcessPoolExecutor
-from joblib.parallel import AutoBatchingMixin, ParallelBackendBase
-from joblib._parallel_backends import LokyBackend, ThreadingBackend
+from joblib.parallel import AutoBatchingMixin, BACKENDS, ParallelBackendBase
+from joblib._parallel_backends import LokyBackend, SequentialBackend, ThreadingBackend
 from scipy.sparse import issparse
+from sklearn import config_context, get_config
 from sklearn.base import clone
 from sklearn.metrics import check_scoring
 from sklearn.model_selection import check_cv
@@ -38,6 +39,7 @@ from dwd._validation import (_comparison_labels, _label_source_and_target, _pand
 from dwd.cv import (DoL2LoD, _validate_score, _accuracy_correct, _accuracy_means,
                     _stationarity_summary, _stock_stratified_splitter)
 from dwd.gen_kern_dwd import KernGDWD
+from dwd.kernel_utils import _kernel_job_request
 
 try:
     from ._grid_report import safe_summarize_grid
@@ -471,6 +473,8 @@ def _check_runtime(expected, *, check_inventory=True, native_threads=1):
     if native_threads != 1:
         options['expected_native_threads'] = native_threads
     observed = runtime_fingerprint(**options)
+    if observed.get('warning_error_policy') != expected.get('warning_error_policy'):
+        raise CheckpointError('Python warning-to-error policy differs from the frozen CV runtime.')
     if observed != expected:
         raise CheckpointError('Source or numerical runtime changed during the run.')
     return observed
@@ -871,7 +875,7 @@ def _native_thread_limit(operation, *, limits):
 
 def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
               run_dir, token, identity_hash, expected_runtime, scale, cv_native_threads=1,
-              *, stop_requested=None):
+              sklearn_config=None, numpy_error_modes=None, kernel_workers=None, *, stop_requested=None):
     """A single worker owns a fold; candidates stay in their original order."""
     directory = io_path(run_dir)
     records = dict(existing)
@@ -901,6 +905,12 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
             assert_generation(directory, token)
             _check_runtime(expected_runtime, check_inventory=False, **guard_options)
             model.set_params(**candidate)
+            if kernel_workers is not None and kernel_workers[candidate_index] is not None:
+                width = kernel_workers[candidate_index]
+                request = model.kernel_kws['n_jobs']
+                if type(request) is not int or request != width:
+                    # Only the fold clone uses the resolved kernel allocation.
+                    model.set_params(kernel_kws={**model.kernel_kws, 'n_jobs': width})
             preparation_seconds = 0.0
             if not model._cv_cache_matches(X_train):
                 started = perf_counter()
@@ -929,8 +939,23 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
         _check_runtime(expected_runtime, **guard_options)
         assert_generation(directory, token)
     lease = worker_lease(directory, token, fold_index)
-    _resource_override(lease, lambda: lease,
-                       partial(_native_thread_limit, score_candidates, limits=cv_native_threads))
+    # Unspecified joblib work stays on this fold, including a last resumed fold
+    # that the planner can execute on the submitting thread.
+    # A backend registered by name on the caller need not exist in loky
+    # workers. Use stock instances so a one-job fold always runs inline.
+    threaded = any(width is not None and width > 1 for width in (kernel_workers or ()))
+    if threaded and BACKENDS.get('threading') is not ThreadingBackend:
+        # sklearn opens its own named threading backend for multiple jobs.
+        raise CheckpointError('Worker threading backend differs from the frozen kernel allocation')
+    config = _JoblibConfig(backend=ThreadingBackend(), n_jobs=1)
+    evaluate = partial(_resource_override, config, config.activate, score_candidates)
+    # Serial folds already run in the caller's numerical configuration.
+    with (
+        config_context(**sklearn_config) if sklearn_config is not None else nullcontext(),
+        np.errstate(call=None, **numpy_error_modes) if numpy_error_modes is not None else nullcontext(),
+    ):
+        _resource_override(lease, lambda: lease,
+                           partial(_native_thread_limit, evaluate, limits=cv_native_threads))
     return fold_index, records
 
 
@@ -1141,16 +1166,37 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                            {'expected_native_threads': cv_native_threads})
 
     def run_search():
+        sklearn_config = get_config()
+        numpy_error_modes = np.geterr()
+        # scikit-learn's delegated kernel threads use NumPy's default modes.
+        # Resolve explicit requests on the submitter, respecting its backend
+        # and CPU budget. A nondefault policy must execute the kernel inline.
+        ordinary = numpy_error_modes == dict(divide='warn', over='warn', under='ignore', invalid='warn')
+        threaded = ordinary and BACKENDS.get('threading') is ThreadingBackend
+        kernel_workers = []
+        for candidate in candidates:
+            kws = candidate.get('kernel_kws', clf.kernel_kws)
+            request = kws.get('n_jobs') if isinstance(kws, dict) else None
+            if request is None:
+                kernel_workers.append(None)
+            else:
+                if not isinstance(request, Integral) or request == 0:
+                    raise ValueError("kernel_kws['n_jobs'] must be a nonzero integer or None.")
+                kernel_workers.append(int(effective_n_jobs(_kernel_job_request(request))) if threaded else 1)
         expected_runtime = runtime_fingerprint(check_inventory=True, **fingerprint_options)
         identity = {
             'schema': _SCHEMA, 'example': 'resumable_kernel_cv',
             'estimator': stable(clf.get_params(deep=False)),
             'candidates': stable(candidates), 'X': array_fingerprint(X),
             'y': label_identity, 'scale': scale, 'scoring': scoring,
+            # These two preferences only change the display of estimators.
+            'sklearn_config': {key: stable(value) for key, value in sklearn_config.items()
+                               if key not in ('display', 'print_changed_only')},
             'accuracy_aggregation': 'exact_equal_fold_proportions_v1',
             'folds': [{'train': array_fingerprint(train), 'test': array_fingerprint(test)}
                       for train, test in folds],
-            'runtime': expected_runtime, 'native_threads': cv_native_threads}
+            'runtime': expected_runtime, 'native_threads': cv_native_threads,
+            'kernel_workers': kernel_workers}
         checkpoint = CheckpointRun(run_dir, identity, resume=resume)
 
         def evaluate():
@@ -1168,7 +1214,9 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                     checkpoint.register_fold(f)
                     yield (clf, X, y, *folds[f], candidates, f, completed[f],
                            str(checkpoint.directory), checkpoint.token, checkpoint.identity_hash,
-                           expected_runtime, scale, cv_native_threads)
+                           expected_runtime, scale, cv_native_threads,
+                           sklearn_config if workers > 1 else None,
+                           numpy_error_modes if workers > 1 else None, kernel_workers)
 
             if workers <= 1:
                 results = [_run_fold(*args) for args in pending_folds()]
@@ -1217,7 +1265,7 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
 
                 # A named kernel can request joblib workers through kernel_kws.
                 # Activate the sequential backend after recording the caller's settings.
-                refit_config = _JoblibConfig(backend='sequential', n_jobs=1)
+                refit_config = _JoblibConfig(backend=SequentialBackend(), n_jobs=1)
                 refit_serially = partial(_resource_override, refit_config, refit_config.activate, refit)
                 if cv_native_threads == 1:
                     refit_serially()

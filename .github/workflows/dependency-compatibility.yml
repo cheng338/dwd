@@ -1,0 +1,60 @@
+name: Dependency compatibility
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, prerelease]
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      DWD_BUILD_ACCEL: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Build and install the development wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/deps-env"
+          source "$RUNNER_TEMP/deps-env/bin/activate"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -IB tests/ci_artifacts.py install --wheel-dir "$RUNNER_TEMP/wheels" --extras test
+      - name: Resolve available prereleases of the scientific dependencies
+        if: matrix.channel == 'prerelease'
+        run: |
+          wheels=("$RUNNER_TEMP"/wheels/*.whl)
+          python -m pip install --upgrade --pre "${wheels[0]}[test]" numpy scipy scikit-learn joblib pandas
+      - name: Record resolved dependencies and prepare the tests
+        id: bundle
+        run: |
+          python -m pip freeze
+          python -m pip check
+          python -IB tests/ci_artifacts.py bundle --source . --destination "$RUNNER_TEMP/dwd-compatibility"
+      - name: Verify the installed wheel and native routes
+        working-directory: ${{ runner.temp }}/dwd-compatibility
+        run: >-
+          python -IB tests/ci_artifacts.py check --dwd-wheel-dir "$RUNNER_TEMP/wheels" --backend native --route-contract current --expected-platform linux --expected-python 3.12
+      - name: Exercise numerical, search, label and persistence contracts
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/dwd-compatibility
+        run: |
+          python -IB -m pytest -q --continue-on-collection-errors tests/test_guarded_rbf.py tests/test_owned_named_rbf.py tests/test_rbf_self_mathematical_contract.py \
+            tests/test_linear_feature_public_full.py tests/test_linear_prepared_operator.py tests/test_named_block_writer.py \
+            tests/test_joblib_search_transport.py tests/test_shared_fold_search.py tests/test_cv_strings.py \
+            tests/test_pandas_sparse_uint64_folds.py tests/test_conic_persistence.py \
+            tests/test_numerical_dependency_metadata.py tests/test_prediction_norm_source_checks.py \
+            tests/test_search_dependency_drift.py tests/test_live_public_cv.py \
+            tests/test_joblib_executor_drift.py tests/test_wide_reporting_scores.py

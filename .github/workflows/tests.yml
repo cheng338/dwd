@@ -82,6 +82,9 @@ jobs:
           --expected-python "${{ matrix.python-version }}"
       - name: Run the complete bundled test suite
         working-directory: ${{ runner.temp }}/dwd-installed-tests
+        env:
+          DWD_TEST_NATIVE_STATIONARITY: ${{ matrix.os == 'windows-latest' && matrix.python-version == '3.12' && matrix.dependencies == 'base' && '1' || '0' }}
+          DWD_TEST_NATIVE_WIDE_SCORES: ${{ matrix.os == 'windows-latest' && matrix.python-version == '3.12' && matrix.dependencies == 'base' && '1' || '0' }}
         run: python -I -B -m pytest tests -o "python_files=test*.py" -ra
       - name: Check OSQP infeasible refits at the supported minimum
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.dependencies == 'socp'

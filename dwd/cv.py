@@ -15,8 +15,6 @@ from functools import cache, partial
 from numbers import Integral
 import numpy as np
 
-# TODO: make this use parallelism
-
 
 def _accuracy_correct(score, count):
     """Recover an unweighted accuracy count without another prediction call.
@@ -201,8 +199,8 @@ class _StringScoreView:
 @cache
 def _sklearn_metric_functions():
     # Some registered scorers use a function that sklearn.metrics does not export.
-    return (*vars(metrics).values(),
-            *(get_scorer(name)._score_func for name in get_scorer_names()))
+    return tuple(getattr(get_scorer(name), '_score_func', None)
+                 for name in get_scorer_names())
 
 
 def _keyword_partial(func):
@@ -214,16 +212,36 @@ def _keyword_partial(func):
     return func, options
 
 
-def _string_cv_scorer(original, strings, escaped, variable_width):
+def _string_cv_scorer(original, strings, escaped, variable_width, *, named):
     """Preserve public make_scorer metric arguments across sklearn's dtype checks."""
+    # With a scorer name the caller supplies no label/positive-class options.
+    # Use the installed metric's public callable and keep response selection on
+    # the fitted estimator, including its decision_function and predict_proba.
+    if named:
+        if not (variable_width or escaped):
+            return original, None
+
+        def score_named(model, X, y):
+            return original(_StringScoreView(model, escaped, True), X, y)
+
+        return score_named, strings
+
     base, call_options = _keyword_partial(original)
     if type(base) is not type(get_scorer('accuracy')):
         return original, None
-    metric, bound = _keyword_partial(base._score_func)
-    builtin_metric = any(metric is func for func in _sklearn_metric_functions())
+    configured_metric = getattr(base, '_score_func', None)
+    options = getattr(base, '_kwargs', None)
+    layout_error = ("This scikit-learn scorer layout does not expose the class options "
+                    "needed for exact string-label scoring. Use a scorer name or a "
+                    "callable accepting (estimator, X, y).")
+    if configured_metric is None or not isinstance(options, dict):
+        raise ValueError(layout_error)
+    metric, bound = _keyword_partial(configured_metric)
+    builtin_metric = (any(metric is func for func in vars(metrics).values())
+                      or any(metric is func for func in _sklearn_metric_functions()))
     converted = {}
     if builtin_metric:
-        options = bound | base._kwargs | call_options
+        options = bound | options | call_options
         labels = options.get('labels')
         boxed = None if labels is None else np.asarray(labels, dtype=object)
         if not escaped and (_contains_nul(options.get('pos_label')) or
@@ -251,7 +269,9 @@ def _string_cv_scorer(original, strings, escaped, variable_width):
     if escaped:
         # sklearn selects the response using the configured metric's positive
         # class before applying call-time metric metadata.
-        get_pos_label = base._get_pos_label
+        get_pos_label = getattr(base, '_get_pos_label', None)
+        if not callable(get_pos_label):
+            raise ValueError(layout_error)
         scorer._get_pos_label = lambda: _escaped_label(get_pos_label())
 
     def score(model, X, y):
@@ -350,7 +370,8 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
         if _stock_stratified_splitter(cv):
             split_y = strings
         if is_classifier(clf):
-            scorer, score_y = _string_cv_scorer(scorer, strings, escaped, variable_width)
+            scorer, score_y = _string_cv_scorer(
+                scorer, strings, escaped, variable_width, named=isinstance(scoring, str))
     else:
         cv = check_cv(cv, y=y, classifier=is_classifier(clf))
     folds = list(cv.split(X, split_y))
@@ -455,8 +476,6 @@ def get_path_scores(clf, X_train, y_train, X_test, y_test, scorer, params,
     # select a precomputed kernel even when the constructor used a named kernel.
     # The ordinary path keeps its original row-only slicing and cache reuse.
     fold_views = {}
-    # fit and score classifier for each parameter setting
-    # TODO: parallelize here
     for param_setting in all_param_settings:
         clf.set_params(**param_setting)
 

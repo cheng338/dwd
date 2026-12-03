@@ -3,7 +3,7 @@ from numbers import Real
 import numpy as np
 
 from sklearn.base import BaseEstimator
-from dwd._validation import _comparison_labels, _sorted_class_labels, check_real_X_y
+from dwd._validation import _binary_class_error, _comparison_labels, _sorted_class_labels, check_real_X_y
 from sklearn.metrics.pairwise import euclidean_distances
 from sklearn.utils.validation import check_is_fitted
 
@@ -70,8 +70,10 @@ class DWD(LinearClassifierMixin, BaseEstimator):
              promote_sparse_features(X, force_float64=True))
         X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
         self.classes_ = _sorted_class_labels(y)
-        if self.classes_.size != 2:
-            raise ValueError('DWD requires exactly two classes.')
+        classes = self.classes_
+        class_count = classes.size
+        if class_count != 2:
+            raise _binary_class_error('DWD', classes, class_count)
         self.n_features_in_ = X.shape[1]
 
         self.C_ = auto_dwd_C(X, y) if self.C == 'auto' else self.C
@@ -176,7 +178,6 @@ def solve_dwd_socp(X, y, C=1.0, *, solver_kws=None):
     objective = v.T @ (rho + sigma + C * eta)
 
     # setup constraints
-    # TODO: do we need explicit SOCP constraints?
     constraints = [rho - sigma == cp.multiply(y, X @ beta + intercept) + eta,
                    cp.SOC(cp.Parameter(value=1), beta)]  # ||beta||_2^2 <= 1
 
@@ -205,11 +206,11 @@ def solve_dwd_socp(X, y, C=1.0, *, solver_kws=None):
 
 def auto_dwd_C(X, y, const=100):
     """
-    Automatic choice of C from Distance-Weighted Discrimination by Marron et al, 2007. Note this only is for the SOCP formulation of DWD.
+    Choose C for SOCP DWD using the rule of Marron et al. (2007).
 
-    C = 100 / d ** 2
-
-    Where d is the median distance between points in either class.
+    C = const / d ** 2, where d is the exact median Euclidean distance over
+    all pairs with one observation from each class. The distance matrix has
+    one entry per pair, including for sparse feature input.
 
     Parameters
     ----------
@@ -220,7 +221,7 @@ def auto_dwd_C(X, y, const=100):
         The vector of binary class labels.
 
     const: float
-        The constanted used to determine C. Originally suggested to be 100.
+        Positive multiplier in the penalty rule. The suggested value is 100.
 
     """
     X = _prepare_auto_C_features(X)
@@ -233,11 +234,11 @@ def auto_dwd_C(X, y, const=100):
     if not isinstance(const, Real) or not np.isfinite(const) or const <= 0:
         raise ValueError('const must be finite and strictly positive.')
 
-    # pariwise distances between points in each class
     D = euclidean_distances(X[y == labels[:1], :],
                             X[y == labels[1:2], :])
 
-    d = np.median(D.ravel())
+    # Only the freshly computed distances are partitioned in place.
+    d = np.median(D.ravel(), overwrite_input=True)
     if not np.isfinite(d) or d <= 0:
         raise ValueError('Automatic DWD C requires a positive median between-class distance.')
 

@@ -6,7 +6,10 @@ upfront. This is not a repair of caller-supplied matrices or a proof of PSD.
 """
 
 import numpy as np
-from sklearn.utils.extmath import row_norms, safe_sparse_dot
+from sklearn.utils import extmath
+from sklearn.utils.extmath import safe_sparse_dot
+
+row_norms = getattr(extmath, 'row_norms', None)
 
 
 def self_kernel_asymmetry(K):
@@ -38,6 +41,9 @@ def norm_sum_rbf(X, Y, *, gamma=None, self_kernel=False):
     """
     if self_kernel and Y is not X:
         raise ValueError('self_kernel requires identical feature objects.')
+    if row_norms is None:
+        from .kernel_utils import _ambiguous_rbf_error
+        raise _ambiguous_rbf_error()
     gamma = 1.0 / X.shape[1] if gamma is None else gamma
     x_norm = row_norms(X, squared=True)
     return _norm_sum_rbf_with_norms(X, Y, gamma=gamma, x_norm=x_norm, self_kernel=self_kernel)
