@@ -15,7 +15,7 @@ from _kernel_cache_observer import assert_no_training_kernel_calls
 
 from dwd import kernel_utils
 from dwd.cv import run_cv
-from dwd.gen_kern_dwd import KernGDWD
+from dwd.gen_kern_dwd import KernGDWD, get_K_eig
 
 
 def _data():
@@ -60,7 +60,13 @@ def test_prepared_fit_tracks_live_parallel_operator(monkeypatch, backend, before
         if backend in ('spectral', 'lbfgs'):
             assert prepared.diagnostics_['eigendecomposition_supplied'] == (before == after)
         scale = 1 if after == 1 else .25
-        reference = _estimator(backend, lambda left, right: scale * (left @ right.T)).fit(X, y)
+        reference_eig = None
+        if backend == 'lbfgs' and before == after:
+            # CV preparation orders eigenpairs differently from a fresh solve.
+            # Match L-BFGS coordinates using the independently expected Gram.
+            reference_eig = get_K_eig(scale * (X @ X.T))
+        reference = _estimator(backend, lambda left, right: scale * (left @ right.T))
+        reference.fit(X, y, K_eig=reference_eig)
         np.testing.assert_allclose(prepared.decision_function(query), reference.decision_function(query),
                                    rtol=2e-9, atol=2e-10)
         np.testing.assert_array_equal(prepared.predict(query), reference.predict(query))
