@@ -1,9 +1,36 @@
-# Distance Weighted Discrimination
+# Overview
 
-Fit a binary linear classifier with `GenDWD`, or use `KernGDWD` for a curved
-decision boundary. Both implement generalized distance-weighted discrimination
-with a free intercept and a scikit-learn interface. The [first example](#fit-and-predict)
-fits both models using DWD's core dependencies.
+This package provides scikit-learn-style estimators for binary classification
+with Distance Weighted Discrimination (DWD). It implements the original method
+of Marron, Todd and Ahn (2007) and the generalized methods of Wang and Zou (2018).
+
+The package supports three DWD formulations.
+
+- Original linear DWD (`dwd.socp_dwd.DWD`) fits the original formulation
+  by second-order cone programming with the optional CVXPY dependency.
+- Generalized linear DWD (`dwd.gen_dwd.GenDWD`) fits a linear decision boundary
+  by majorization-minimization for a chosen loss exponent `q`.
+- Kernel generalized DWD (`dwd.gen_kern_dwd.KernGDWD`) fits the generalized
+  method with a kernel, such as an RBF kernel for a nonlinear decision boundary.
+
+[Iain Carmichael](https://idc9.github.io/) wrote the original Python implementation.
+David Allemang and [Kitware](https://kitware.com/) maintained the upstream
+[slicersalt/dwd](https://github.com/slicersalt/dwd) project. [Chang Cheng](https://github.com/cheng338)
+guides development of this [fork](https://github.com/cheng338/dwd), which retains the [MIT license](LICENSE.txt).
+
+This fork corrects solver updates and cross-validation, accelerates kernel
+fits, and reports whether a generalized DWD fit met its stationarity target.
+The formulations retain their unregularized intercepts. The
+[fitting example](#fit-and-predict) shows both generalized estimators using
+the core dependencies.
+
+Marron, J. S., Todd, M. J., and Ahn, J. (2007).
+[Distance-weighted discrimination](https://doi.org/10.1198/016214507000001120).
+*Journal of the American Statistical Association*, 102(480), 1267-1271.
+
+Wang, B., and Zou, H. (2018).
+[Another look at distance-weighted discrimination](https://doi.org/10.1111/rssb.12244).
+*Journal of the Royal Statistical Society: Series B*, 80(1), 177-198.
 
 ## Installation
 
@@ -128,13 +155,6 @@ has its own [DWD 2.0.2 source and guides](https://github.com/cheng338/dwd/tree/v
 - [`docs/linear_resources.md`](docs/linear_resources.md) explains dense preparation costs for linear fits.
 - [`docs/compiled_residual.md`](docs/compiled_residual.md) covers native builds and runtime eligibility. [`docs/installed-tests.md`](docs/installed-tests.md) covers checkout and wheel tests.
 - [`docs/index.rst`](docs/index.rst) is the Sphinx reference entry point. [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`CHANGES.md`](CHANGES.md) and [`VALIDATION.md`](VALIDATION.md) record migrations, release history and tested configurations.
-
-Iain Carmichael implemented DWD in Python. David Allemang and Kitware maintained
-the upstream package. Chang Cheng guides the subsequent development of this fork.
-[Original author](https://idc9.github.io/) · [Upstream repository](https://github.com/slicersalt/dwd) · [Maintained fork](https://github.com/cheng338/dwd).
-
-- Marron, J. S., Todd, M. J., and Ahn, J. (2007). *Distance-weighted discrimination*. *Journal of the American Statistical Association* 102(480), 1267–1271. [Article](https://doi.org/10.1198/016214507000001120).
-- Wang, B., and Zou, H. (2018). *Another look at distance-weighted discrimination*. *Journal of the Royal Statistical Society: Series B* 80(1), 177–198. [Article](https://doi.org/10.1111/rssb.12244).
 
 DWD retains its MIT license. Adapted scikit-learn code carries BSD-3-Clause,
 and CPython-derived arithmetic carries Python-2.0.1. Both license files ship
