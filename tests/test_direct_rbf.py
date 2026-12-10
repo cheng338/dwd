@@ -135,6 +135,24 @@ class DirectRBFTests(unittest.TestCase):
         for original, current in zip(before, (S.data, S.indices, S.indptr)):
             np.testing.assert_array_equal(original, current)
 
+    def test_dense_tile_uses_the_current_distance_dtype(self):
+        tile = np.ones((1, 8), dtype=np.float64)
+        original_exp = math.exp
+
+        def retype_after_first_distance(exponent):
+            if tile.dtype == np.float64:
+                tile.dtype = np.complex64
+                tile.fill(4 + 2j)
+            return original_exp(exponent)
+
+        with patch('dwd._direct_rbf.cdist', return_value=tile), \
+                patch('dwd._direct_rbf.math.exp', side_effect=retype_after_first_distance), \
+                self.assertWarns(np.exceptions.ComplexWarning):
+            actual = accurate_rbf(np.zeros((1, 2)), np.ones((8, 2)), gamma=1.)
+
+        expected = [[original_exp(-1.)] + [original_exp(-4.)] * 7]
+        np.testing.assert_array_equal(actual, expected)
+
     def test_dense_read_only_inputs_and_empty_queries(self):
         before = self.X.copy()
         self.X.flags.writeable = False

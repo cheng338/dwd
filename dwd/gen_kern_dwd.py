@@ -7,9 +7,9 @@ from types import MethodType
 
 from sklearn.base import BaseEstimator
 from sklearn.utils import check_array, check_random_state
-from dwd._validation import (_MixedTemporalObservations, _binary_class_error,
+from dwd._validation import (_MixedTemporalObservations, _PLAIN_INTEGER_TYPES, _binary_class_error,
                              _comparison_labels, _label_source_and_target,
-                             _sorted_class_labels, _temporal_cast,
+                             _sorted_class_labels, _temporal_cast, _validate_feature_schema,
                              _temporal_comparison_targets, _temporal_label_matches, check_real_X_y,
                              exact_label_matches, require_real)
 
@@ -17,10 +17,11 @@ from dwd.utils import pm1, parameters_equal
 from dwd.gen_dwd import V, V_grad
 from dwd.kernel_utils import (KernelClfMixin, _PREDICTION_BATCH_DEFAULT,
                               _PREDICTION_JOBS_DEFAULT, _ORIGINAL_DECISION_FUNCTION,
-                              _validate_prediction_jobs)
+                              _prediction_batch_width, _validate_prediction_jobs)
 from dwd._guarded_rbf import OWNED_MODES, OWNED_NORM_FIRST, OWNED_SEQUENTIAL
 from dwd.cv import run_cv, _validate_dwd_candidate_parameters
 from dwd._eigen import validated_eigh
+from dwd._linear_dispatch import _standard_linear_dispatch
 from dwd._fit_state import fit_with_cleanup
 from dwd._linear_action import validate_linear_action
 from dwd._residual_order import resolve_residual_check_order
@@ -295,6 +296,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             raise ValueError("rbf_computation='direct' constructs K from features; supplied K is unsupported.")
         # Callers own K's correspondence to X. Supplied eigenpairs are also
         # checked numerically against K before any corrected MM iterations.
+        _validate_feature_schema(self, X, reset=True)
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype=np.float64)
@@ -313,15 +315,27 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
 
         if K is None:
             linear_context = _linear_fit_context(self) if _is_named_linear(self) else None
+            observation = None
+            if linear_context is not None:
+                if not linear_context[1]:
+                    observation = {}
+                elif linear_context[0] is None:
+                    from ._kernel_workers import standard_named_executor
+                    if not standard_named_executor():
+                        observation = {}
+            compute_training = self._compute_training_kernel
+            if observation is not None:
+                def compute_training(X):
+                    return self._compute_training_kernel(X, linear_observation=observation)
             cache_check = self._cv_cache_matches
             if _bound_to(cache_check, self, _ORIGINAL_CV_CACHE_MATCHES):
                 used_cv_cache = self._cv_inputs_match(X)
             else:
                 used_cv_cache = cache_check(X)
-            if used_cv_cache and _linear_cache_needs_comparison(self):
+            if used_cv_cache and (observation is not None or _linear_cache_needs_comparison(self)):
                 # The live evaluator can change even while X and the kernel
                 # name stay fixed. Keep its result on a miss as well as a hit.
-                K = self._compute_training_kernel(X)
+                K = compute_training(X)
                 used_cv_cache = np.array_equal(K, self._cv_K)
             if used_cv_cache:
                 if K is None:
@@ -335,10 +349,21 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
                 if K_eig is None:
                     K_eig = self._K_eig
             elif K is None:
-                K = self._compute_training_kernel(X)
+                K = compute_training(X)
             if linear_context is not None:
                 jobs, standard, *filtered = linear_context
-                if (standard or filtered) and _linear_fit_context(self) != linear_context:
+                if observation is not None:
+                    if 'widths' in observation:
+                        jobs = _observed_width(observation['widths'])
+                    else:
+                        jobs = observation.get('fallback', jobs)
+                    options = self.kernel_kws_ or {}
+                    filtering = options.get('filter_params', False)
+                    if ('forwarded' in observation and type(filtering) in (bool, np.bool_) and filtering
+                            and options.keys() - {'filter_params', 'n_jobs'}):
+                        filtered = [observation['forwarded']]
+                    linear_context = jobs, standard, *filtered
+                elif (standard or filtered) and _linear_fit_context(self) != linear_context:
                     linear_context = jobs, False
                 self._linear_kernel_context_ = linear_context
         if np.shape(K) != (X.shape[0], X.shape[0]):
@@ -421,10 +446,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         if self.callback is not None and not callable(self.callback):
             raise TypeError('callback must be callable or None.')
         _validate_prediction_jobs(self.prediction_jobs)
-        batch = self.prediction_batch_size
-        if batch is not None and (isinstance(batch, (bool, np.bool_)) or
-                                 not isinstance(batch, Integral) or batch <= 0):
-            raise ValueError('prediction_batch_size must be a positive integer or None.')
+        _prediction_batch_width(self.prediction_batch_size, integer_types=Integral)
         if self.stopping == 'validation' and validation_data is None:
             raise ValueError("stopping='validation' requires explicit validation_data.")
         if self.stopping != 'validation' and validation_data is not None:
@@ -473,7 +495,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
             kernel_utils._warn_unguarded_rbf()
         return supported
 
-    def _compute_training_kernel(self, X):
+    def _compute_training_kernel(self, X, *, linear_observation=None):
         """Construct the requested RBF policy without changing solver checks."""
         from ._rbf_self_construction import POLICY, qualified
         self.kernel_self_construction_ = None
@@ -492,7 +514,8 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         self.kernel_computation_ = (OWNED_NORM_FIRST if trusted_self else
                                     OWNED_SEQUENTIAL if guarded else 'sklearn')
         self.kernel_symmetry_correction_ = 0.0
-        K = self._compute_kernel(X)
+        K = (self._compute_kernel(X) if linear_observation is None else
+             _observed_linear_kernel(self, X, self.kernel_kws_ or {}, observation=linear_observation))
         if (isinstance(self.kernel, str)
                 and self.kernel == 'rbf'
                 and getattr(self._compute_kernel, '__func__', None)
@@ -536,6 +559,7 @@ class KernGDWD(KernelClfMixin, BaseEstimator):
         if not isinstance(validation_data, (tuple, list)) or len(validation_data) != 2:
             raise ValueError('validation_data must be an (X_validation, y_validation) pair.')
         X_val, label_source = validation_data
+        _validate_feature_schema(self, X_val)
         X_val = promote_sparse_features(X_val, force_float64=True)
         label_source, original_y = _label_source_and_target(label_source, 'observations')
         original_y, classes = _temporal_comparison_targets(original_y, self.classes_)
@@ -821,49 +845,6 @@ _ORIGINAL_PREDICTION_TAGS = KernGDWD.__sklearn_tags__
 _ORIGINAL_FITTED_CHECK = KernGDWD.__sklearn_is_fitted__
 
 
-def _linear_kernel_bindings(*, snapshot=False):
-    """Finite standard-linear construction boundary, not a library attestation."""
-    import sklearn.metrics.pairwise as pairwise
-    import sklearn.utils.extmath as extmath
-    import sklearn.utils.validation as validation
-    from . import kernel_utils as ku
-    from ._prediction_norms import _registered_sklearn_kernel
-    return (
-        (getattr(ku, 'pairwise_kernels', None), pairwise, 'pairwise_kernels'),
-        (getattr(pairwise, 'pairwise_kernels', None), pairwise, 'pairwise_kernels'),
-        (getattr(pairwise, 'linear_kernel', None) if snapshot else _registered_sklearn_kernel('linear'),
-         pairwise, 'linear_kernel'),
-        (getattr(pairwise, 'linear_kernel', None), pairwise, 'linear_kernel'),
-        (getattr(pairwise, 'check_pairwise_arrays', None), pairwise, 'check_pairwise_arrays'),
-        (getattr(pairwise, 'safe_sparse_dot', None), extmath, 'safe_sparse_dot'),
-        (getattr(extmath, 'safe_sparse_dot', None), extmath, 'safe_sparse_dot'),
-        (getattr(pairwise, 'check_array', None), validation, 'check_array'),
-        (getattr(validation, 'check_array', None), validation, 'check_array'),
-    )
-
-
-def _unwrapped_linear_sources(bindings):
-    from ._prediction_norms import _source_function
-    resolved = {}
-    # Only ordinary installed sources can use the identity shortcut. A
-    # forwarding function can retain its identity while its target changes.
-    return tuple(fn if _source_function(fn, module, name, _resolved=resolved) else None
-                 for fn, module, name in bindings)
-
-
-def _linear_sources_ok(bindings, originals):
-    from ._prediction_norms import _source_function
-    resolved = {}
-    return all(fn is not None and (
-        fn is original or _source_function(
-            fn, module, name, _resolved=resolved, _allow_forward=True))
-        for (fn, module, name), original in zip(bindings, originals))
-
-
-# Snapshot expected definitions without invoking the live registry at import.
-_LINEAR_KERNEL_SOURCES = _unwrapped_linear_sources(_linear_kernel_bindings(snapshot=True))
-
-
 def _bound_to(method, estimator, original):
     return (getattr(method, '__func__', None) is original
             and getattr(method, '__self__', None) is estimator)
@@ -904,19 +885,21 @@ def _linear_construction_route(estimator):
     return 'verify_gram'
 
 
-def _standard_linear_dispatch(n_jobs, forwarded=()):
-    from ._prediction_norms import _sklearn_dispatch_helper_ok
-    bindings = _linear_kernel_bindings()
-    return (_linear_sources_ok(bindings, _LINEAR_KERNEL_SOURCES)
-            and _sklearn_dispatch_helper_ok(bindings[0][0], 'linear', n_jobs=n_jobs, forwarded=forwarded))
-
-
 def _linear_effective_jobs(request):
-    # Use joblib's public count even for a third-party backend. It records
-    # scheduling only; qualifying the evaluator is a separate check.
+    # The caller has proved that inspecting this count runs no application code.
     from joblib import effective_n_jobs
     from .kernel_utils import _kernel_job_request
     return int(effective_n_jobs(_kernel_job_request(request)))
+
+
+def _linear_job_lookup_safe(request):
+    # joblib returns immediately for an explicit scalar one. Only ordinary
+    # integer types can take this shortcut without calling application code.
+    if (type(request) is int or id(type(request)) in _PLAIN_INTEGER_TYPES) and request == 1:
+        from ._linear_dispatch import _stock_resolver
+        return _stock_resolver()
+    from ._kernel_workers import safe_backend_lookup
+    return safe_backend_lookup(require_stock_count=True)
 
 
 def _linear_fit_context(estimator):
@@ -938,22 +921,27 @@ def _linear_fit_context(estimator):
     if request is not None and (not isinstance(request, Integral) or request == 0):
         # Leave parameter validation to the selected evaluator.
         return None
-    jobs = _linear_effective_jobs(request)
+    jobs = _linear_effective_jobs(request) if _linear_job_lookup_safe(request) else None
+    standard, *filtered = _linear_fit_dispatch(kws, request)
+    return (jobs, standard, *filtered)
+
+
+def _linear_fit_dispatch(kws, request):
     filter_params = kws.get('filter_params', False)
     if type(filter_params) not in (bool, np.bool_):
-        return jobs, False
+        return (False,)
     _, forwarded = _linear_forwarded_keywords(kws)
     if forwarded is None:
         # An unfamiliar filter leaves the fit-time count known. Keep using the
         # public evaluator at that count and decline an unverified transition.
-        return jobs, False
+        return (False,)
     ordinary = all(key == 'dense_output' and type(kws[key]) in (bool, np.bool_) for key in forwarded)
     standard = ordinary and _standard_linear_dispatch(request, forwarded)
     if filter_params and any(key not in ('filter_params', 'n_jobs') for key in kws):
         # Save both the accepted and the discarded keyword bindings by keeping
         # the effective set alongside the estimator's complete fitted options.
-        return jobs, standard, frozenset(forwarded)
-    return jobs, standard
+        return standard, frozenset(forwarded)
+    return (standard,)
 
 
 def _linear_forwarded_keywords(kws, *, legacy=False):
@@ -967,56 +955,217 @@ def _linear_forwarded_keywords(kws, *, legacy=False):
     return True, keys
 
 
+def _observed_width(widths):
+    # Sklearn selects its branch once, and selects its partition count again
+    # on the threaded branch. Stateful backends can return different values.
+    if len(widths) == 1 and widths[0] == 1:
+        return 1
+    if len(widths) == 2 and all(width is not None and width > 0 for width in widths):
+        return widths[0] if widths[0] == widths[1] else tuple(widths)
+    return None
+
+
+def _changed_linear_width(expected, actual):
+    return ValueError(f'Cannot verify the fitted named linear kernel after the effective job count '
+                      f'changed from {expected} to {actual}. Predict with the fitted job count, '
+                      'or refit with the intended matrix-level callable kernel.')
+
+
+def _observed_linear_kernel(estimator, query, kws, *, observation=None, expected=None, fitted_keys=None,
+                            restored_keys=None):
+    from types import FunctionType
+    from . import kernel_utils as ku
+    from ._linear_dispatch import (_KernelGlobals, _ReplayWriterGlobals, _replay_target,
+                                   bind_observed_selector, observed_selector)
+    from ._named_executor import cached_executor_layouts
+    from ._prediction_norms import _EXECUTOR_IMPL, _PAIRWISE, _exact_dispatch_layout
+
+    dispatcher = ku.pairwise_kernels
+    # The imported wrapper can retain its identity and __wrapped__ while
+    # its code changes. Only a currently recognized validation wrapper can
+    # be rebound to the call-local selector.
+    selector, layout = observed_selector(dispatcher)
+    options = ku._named_kernel_options(**kws)
+    widths = []
+    observe_width = observation is not None or expected is not None
+    checked_before_dispatch = False
+
+    def unobserved():
+        raise ValueError('Cannot verify the fitted named linear kernel at the fitted job count. '
+                         'Refit with the intended matrix-level callable kernel.')
+
+    def unobserved_executor():
+        # A replacement can have an arbitrary body. Preserve its original
+        # equal-count route only under a separately verifiable stock context.
+        request = options.get('n_jobs')
+        count = _linear_effective_jobs(request) if _linear_job_lookup_safe(request) else None
+        if observation is not None:
+            observation['fallback'] = count
+        if expected is not None and (count is None or type(expected) is tuple):
+            unobserved()
+        if expected is not None and count != expected:
+            raise _changed_linear_width(expected, count)
+
+    def observed_executor(*args, **kwargs):
+        # The selector has performed its actual registry and filter lookups.
+        # Read its actual executor, including a rebinding during selection.
+        if observation is not None:
+            observation['forwarded'] = frozenset(kwargs)
+        restored = restored_keys
+        if fitted_keys is not None and kwargs.keys() != fitted_keys:
+            restored = fitted_keys - kwargs.keys()
+            kwargs = {key: value for key, value in kws.items() if key in fitted_keys}
+        helper = selector.__globals__[layout[1]]
+        replay = fitted_keys is not None or restored_keys is not None
+        executor = _replay_target(helper, _EXECUTOR_IMPL) if replay else helper
+        serial, threaded, whole = (cached_executor_layouts(executor.__code__)
+                                   if executor is not None and executor is _EXECUTOR_IMPL else (None, None, False))
+        if observe_width and not checked_before_dispatch and not (whole and executor is helper):
+            unobserved_executor()
+        if not whole and (not replay or serial is None or threaded is None
+                          or args[2] is executor.__globals__.get('euclidean_distances')):
+            return helper(*args, **kwargs)
+
+        if observation is not None:
+            observation['widths'] = widths
+
+        def observed_count(request):
+            count = executor.__globals__['effective_n_jobs'](request)
+            # Leave custom integer arithmetic and conversions to sklearn.
+            if type(count) is np.ndarray and count.ndim == 0 and count.dtype.kind in 'iu':
+                width = int(count.item())
+            else:
+                width = int(count) if type(count) is int or id(type(count)) in _PLAIN_INTEGER_TYPES else None
+            widths.append(width)
+            if expected is not None:
+                required = expected[len(widths) - 1] if type(expected) is tuple else expected
+                if width != required:
+                    raise _changed_linear_width(required, width)
+            return count
+
+        overrides = {'effective_n_jobs': observed_count} if observe_width else {}
+        if restored:
+            bindings = _ReplayWriterGlobals(executor, threaded, restored, **overrides)
+        elif observe_width:
+            bindings = _KernelGlobals(executor.__globals__, executor.__builtins__, **overrides)
+        else:
+            return helper(*args, **kwargs)
+        execute = FunctionType(executor.__code__, bindings, executor.__name__,
+                               executor.__defaults__, executor.__closure__)
+        return execute(*args, **kwargs)
+
+    bound = (bind_observed_selector(dispatcher, selector, layout[1], observed_executor)
+             if layout is not None else None)
+    if bound is None:
+        if observe_width:
+            unobserved_executor()
+            checked_before_dispatch = True
+        if restored_keys is not None or fitted_keys is not None:
+            # Retain the admission check above, then observe the real filter
+            # and both width lookups if the selector exposes its executor.
+            target = _replay_target(dispatcher, _PAIRWISE)
+            selector, layout = observed_selector(target)
+            if selector is not None and layout is None:
+                layout = _exact_dispatch_layout(selector.__code__, with_filter=True)
+            if layout is not None:
+                bound = bind_observed_selector(target, selector, layout[1], observed_executor)
+        if bound is None and fitted_keys is not None:
+            selector_known, live_keys = _linear_forwarded_keywords(kws)
+            if not selector_known:
+                unobserved()
+            if live_keys != fitted_keys:
+                options = {key: value for key, value in options.items() if key in fitted_keys or key == 'n_jobs'}
+                options['filter_params'] = False
+    return (dispatcher if bound is None else bound)(X=estimator._Xfit, Y=query, metric='linear', **options)
+
+
+def _fixed_linear_prediction_batches(estimator, query):
+    """Recognize ordinary numeric slices with an established, fixed inline kernel."""
+    from ._aligned_prediction import _standard_warning_output
+    from ._linear_dispatch import fixed_inline_batches
+
+    return (type(query) is np.ndarray and query.dtype == np.float64
+            and type(estimator._Xfit) is np.ndarray and type(estimator.dual_coef_) is np.ndarray
+            and type(estimator.intercept_) is np.ndarray and type(estimator.kernel_) is str
+            and (estimator.kernel_kws_ is None or type(estimator.kernel_kws_) is dict and not estimator.kernel_kws_)
+            and len(estimator._linear_kernel_context_) == 2 and _linear_estimator_methods_ok(estimator)
+            and _standard_warning_output() and fixed_inline_batches(estimator))
+
+
 def _linear_prediction_kernel(estimator):
     """Choose the fitted named-linear evaluator within the query's job budget."""
     fit_jobs, standard, *filtered = estimator._linear_kernel_context_
     kws = estimator.kernel_kws_ or {}
     request = kws.get('n_jobs')
+    if not standard and fit_jobs is not None and _linear_estimator_methods_ok(estimator, allow_subclass=True):
+        # Batches are sliced and kernel callbacks run between invocations.
+        # Verify the actual resolver inside each selected sklearn executor.
+        fitted_keys = filtered[0] if filtered else None
+        return lambda query: _observed_linear_kernel(estimator, query, kws, expected=fit_jobs, fitted_keys=fitted_keys)
+    safe = _linear_job_lookup_safe(request)
+    if fit_jobs is None or not safe or type(fit_jobs) is tuple:
+        # A lazy application backend can choose a different width each time
+        # it is created. If both paths still use the fitted linear evaluator,
+        # leave the first (and each subsequent) real lookup to sklearn.
+        if not _linear_estimator_methods_ok(estimator, allow_subclass=True):
+            return None
+        _, live = _linear_forwarded_keywords(kws, legacy=not filtered)
+        forwarded = filtered[0] if filtered else live
+        from ._kernel_workers import named_kernel_worker_count, standard_named_executor
+        if (standard and forwarded is not None
+                and (standard_named_executor() or named_kernel_worker_count(request) == 1)
+                and _standard_linear_dispatch(request, forwarded)):
+            if not filtered or forwarded == live:
+                return None
+            return _linear_prediction_replay(estimator, kws, request, forwarded, live)
+        if fit_jobs is None:
+            raise ValueError('Cannot verify the fitted named linear evaluator after a fit '
+                             'with an unobserved worker count. Refit with the intended '
+                             'matrix-level callable kernel.')
+        if filtered:
+            return _linear_prediction_replay(estimator, kws, request, forwarded, live, expected=fit_jobs)
+        return lambda query: _observed_linear_kernel(estimator, query, kws, expected=fit_jobs)
     jobs = _linear_effective_jobs(request)
-    if jobs == fit_jobs and not filtered:
+    # Two-field fitted states predate saved bindings. Keep their narrower
+    # filtering qualification when a different worker count is requested.
+    _, live = (_linear_forwarded_keywords(kws, legacy=not filtered)
+               if standard or filtered else (False, None))
+    forwarded = filtered[0] if filtered else live
+    replay_filter = bool(filtered and forwarded != live)
+    ordinary = standard and forwarded is not None and _standard_linear_dispatch(request, forwarded)
+    if ordinary and not replay_filter:
         return None
     if not _linear_estimator_methods_ok(estimator, allow_subclass=True):
         return None
-    # Two-field fitted states predate saved bindings. Keep their narrower
-    # filtering qualification when a different worker count is requested.
-    selector_known, live = (_linear_forwarded_keywords(kws, legacy=not filtered)
-                            if standard or filtered else (False, None))
-    forwarded = filtered[0] if filtered else live
-    replay_filter = bool(filtered and forwarded != live)
     if jobs == fit_jobs:
-        if not replay_filter:
-            return None
-        # A custom fit retains its evaluator at this count. For a previously
-        # standard executor, check that its current writer can bind the saved
-        # keywords. A custom registered evaluator still receives those keys.
-        from .kernel_utils import pairwise_kernels
-        from ._prediction_norms import _sklearn_dispatch_helper_ok
-        current_ok = ((not standard and selector_known) or _sklearn_dispatch_helper_ok(
-            pairwise_kernels, 'linear', n_jobs=request, forwarded=forwarded))
-    else:
-        current_ok = standard and forwarded is not None and _standard_linear_dispatch(request, forwarded)
-        if current_ok and not replay_filter:
-            return None
-    if not current_ok:
+        if ordinary:
+            return _linear_prediction_replay(estimator, kws, request, forwarded, live)
+        # The fitted count is still available, but a replacement evaluator
+        # or filter can select another backend during this very call.
+        keys = filtered[0] if filtered else None
+        return lambda query: _observed_linear_kernel(estimator, query, kws, expected=fit_jobs, fitted_keys=keys)
+    if not ordinary:
         if (standard and forwarded is not None and fit_jobs < jobs
                 and _standard_linear_dispatch(fit_jobs, forwarded)):
             request = fit_jobs
         elif standard and replay_filter and jobs > 1 and _standard_linear_dispatch(1, forwarded):
             request = 1
-        elif jobs == fit_jobs:
-            raise ValueError('Cannot verify the fitted named linear keyword bindings. '
-                             'Refit with the intended matrix-level callable kernel.')
         else:
-            raise ValueError(
-                f'Cannot verify the fitted named linear kernel after the effective job count '
-                f'changed from {fit_jobs} to {jobs}. Predict with the fitted job count, '
-                'or refit with the intended matrix-level callable kernel.')
+            raise _changed_linear_width(fit_jobs, jobs)
 
+    return _linear_prediction_replay(estimator, kws, request, forwarded if replay_filter else None, live)
+
+
+def _linear_prediction_replay(estimator, kws, request, forwarded, live, *, expected=None):
     from .kernel_utils import _named_kernel_options, pairwise_kernels
-    if replay_filter:
+    if forwarded is not None:
         # Python passes **kwargs in insertion order, including to a custom kernel.
         options = {key: value for key, value in kws.items() if key in forwarded}
         options.update(filter_params=False, n_jobs=request)
+        restored = forwarded if live is None else forwarded - live
+        if restored or expected is not None:
+            return lambda query: _observed_linear_kernel(estimator, query, options, expected=expected,
+                                                         restored_keys=restored)
     else:
         options = dict(kws, n_jobs=request)
     def compute(query):
@@ -1262,6 +1411,7 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
             raise ValueError('KernGDWDCV does not create monitoring splits. Use a plain '
                              'KernGDWD with explicit validation_data inside an explicitly '
                              'constructed training/monitoring/CV procedure.')
+        _validate_feature_schema(self, X, reset=True)
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype='numeric')
@@ -1298,6 +1448,8 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
                    refit_best=True)
 
         self.best_estimator_ = best_clf
+        if hasattr(self, 'feature_names_in_'):
+            best_clf.feature_names_in_ = self.feature_names_in_.copy()
 
         self.best_params_ = best_params
         self.best_score_ = best_score
@@ -1328,12 +1480,21 @@ class KernGDWDCV(KernelClfMixin, BaseEstimator):
                       if prediction_batch_size is _PREDICTION_BATCH_DEFAULT
                       else prediction_batch_size)
         jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
-        score = self.best_estimator_.decision_function
-        if type(score) is not MethodType or score.__func__ is not _ORIGINAL_DECISION_FUNCTION:
+        winner = self.best_estimator_
+        score = winner.decision_function
+        if (type(score) is not MethodType or score.__self__ is not winner
+                or score.__func__ is not _ORIGINAL_DECISION_FUNCTION):
             from .prediction import single_worker_prediction
             _validate_prediction_jobs(jobs)
+            _validate_feature_schema(self, X)
             with single_worker_prediction():
                 return score(X, prediction_batch_size=batch_size)
+        # A separately refitted winner may now enforce different columns.
+        # A stock winner with the same schema checks the original input once.
+        names = getattr(self, 'feature_names_in_', None)
+        winner_names = getattr(winner, 'feature_names_in_', None)
+        if names is not winner_names and not np.array_equal(names, winner_names):
+            _validate_feature_schema(self, X)
         return score(X, prediction_batch_size=batch_size, prediction_jobs=jobs)
 
 
@@ -1525,7 +1686,6 @@ def c_from_lambd(K, lambd, q, alpha, K_alpha=None):
 
     It can be zero for a zero fitted norm or infinity when the conversion is
     outside floating-point range. Neither changes the supplied lambd or fit.
-    from lambda.
     """
     if K_alpha is None:
         K_alpha = K.dot(alpha)

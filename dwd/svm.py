@@ -8,7 +8,7 @@ from dwd.linear_model import LinearClassifierMixin
 from dwd._fit_state import fit_with_cleanup
 from dwd._conic_persistence import PersistentProblem
 from dwd.utils import pm1
-from dwd._validation import _binary_class_error, _sorted_class_labels, check_real_X_y
+from dwd._validation import _binary_class_error, _sorted_class_labels, _validate_feature_schema, check_real_X_y
 from dwd._sparse_features import promote_sparse_features
 
 
@@ -98,6 +98,7 @@ class SVM(LinearClassifierMixin, BaseEstimator):
 
     @fit_with_cleanup
     def fit(self, X, y):
+        _validate_feature_schema(self, X, reset=True)
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
         self.classes_ = _sorted_class_labels(y)

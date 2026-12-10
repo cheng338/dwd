@@ -252,6 +252,10 @@ with parallel_config(n_jobs=1), threadpool_limits(limits=1):
 selected_model = search.best_estimator_
 ```
 
+For pandas inputs with named columns, put `NamedColumns()` before
+`StandardScaler()` so each fold and the fitted pipeline check the original
+column order. [Named DataFrame pipeline example](classification.md#checking-columns-before-scaling)
+
 `KernGDWD.fit` does not split validation data or launch a search. The optional
 `KernGDWDCV` wrapper and `run_cv` provide explicit standalone tuning with
 fold-specific kernel caching. By default, CV caches the training kernel;
@@ -307,12 +311,19 @@ For SOCP `DWD` only, `C='auto'` selects the documented distance-based heuristic
 `100 / d**2`, where `d` is the exact median **between-class** training distance. Use it
 when that scale-based starting rule is appropriate and an explicitly tuned `C`
 has not been selected. It is not a validation search or an optimality guarantee.
-It depends on feature scaling, requires a positive finite median, and constructs
-one dense matrix with an entry per cross-class pair, even for sparse inputs.
-With 50,000 observations per class, the distances alone occupy 20 GB in
-float64 (2.5 billion entries at 8 bytes each). Median selection reuses that
-buffer. An explicit positive `C` skips the distance calculation. Compare the
-heuristic with explicit values using training-only validation, computing the
+It depends on feature scaling and requires a positive median. For an even
+number of pairs it averages the two middle Euclidean distances. The distance
+calculation uses float64 coordinates, including for validated float32 inputs.
+Float32 sparse inputs retain their range checks when duplicate coordinates are
+combined. Rescaling can recover a representable penalty even when the median
+distance or its square exceeds float64 range.
+
+The main working array has one float64 entry per cross-class pair, even for
+sparse inputs. At 50,000 observations per class it occupies 20 GB (2.5 billion
+entries at 8 bytes each). On eligible inputs, bounds on squared distances locate
+the pairs that need direct evaluation. Ambiguous bounds or extreme distances
+can require additional passes. An explicit positive `C` skips the distance
+calculation. Compare the heuristic with explicit values using training-only validation, computing the
 heuristic inside each training fold. The default remains `C=1.0`, and the SVM
 class does not accept this `'auto'` policy. With the `socp` extra installed and binary
 training data in `X_train, y_train`, inspect the selected penalty and solver

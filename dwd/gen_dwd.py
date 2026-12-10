@@ -7,7 +7,7 @@ from numbers import Real
 from sklearn.base import BaseEstimator
 from sklearn.utils import check_array, check_random_state
 from dwd._validation import (
-    _binary_class_error, _sorted_class_labels, check_real_X_y, contains_complex,
+    _binary_class_error, _sorted_class_labels, _validate_feature_schema, check_real_X_y, contains_complex,
     validate_unregularized_design,
 )
 from dwd._sparse_features import promote_sparse_features
@@ -122,6 +122,7 @@ class GenDWD(LinearClassifierMixin, BaseEstimator):
         -------
         self : object
         """
+        _validate_feature_schema(self, X, reset=True)
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype=np.float64)
@@ -302,6 +303,7 @@ class GenDWDCV(LinearClassifierMixin, BaseEstimator):
         -------
         self : object
         """
+        _validate_feature_schema(self, X, reset=True)
         X = promote_sparse_features(X, force_float64=True)
         X, y = check_real_X_y(X, y, accept_sparse='csr',
                          dtype='numeric')
@@ -322,6 +324,8 @@ class GenDWDCV(LinearClassifierMixin, BaseEstimator):
                    refit_best=True)
 
         self.best_estimator_ = best_clf
+        if hasattr(self, 'feature_names_in_'):
+            best_clf.feature_names_in_ = self.feature_names_in_.copy()
 
         self.best_params_ = best_params
         self.best_score_ = best_score
@@ -631,6 +635,32 @@ def get_P0_eig(X):
     return U, D
 
 
+def _registered_numpy_insert():
+    """Use direct gradient assembly only with a unique NumPy insert dispatcher."""
+    try:
+        from numpy.testing.overrides import get_overridable_numpy_array_functions
+    except ImportError:
+        return object()
+    matches = [func for func in get_overridable_numpy_array_functions()
+               if getattr(func, '__name__', None) == 'insert']
+    return matches[0] if len(matches) == 1 else object()
+
+
+_GRADIENT_INSERT = _registered_numpy_insert()
+
+
+def _prepend_gradient(insert, vector, intercept):
+    """Prepend a scalar to an ordinary float64 gradient without arithmetic."""
+    if (insert is _GRADIENT_INSERT and type(vector) is np.ndarray
+            and vector.ndim == 1 and vector.dtype is _REUSE_GRADIENT_DTYPE
+            and (type(intercept) is float or type(intercept) is np.float64)):
+        result = np.ndarray(vector.size + 1, dtype=vector.dtype)
+        result[0] = intercept
+        result[1:] = vector
+        return result
+    return insert(vector, 0, intercept)
+
+
 def get_step_implicit(X, y, beta, offset, lambd, q, U, v, g, pi,
                       UP=None, X_beta=None, *, _gradient=None):
     """
@@ -645,9 +675,9 @@ def get_step_implicit(X, y, beta, offset, lambd, q, U, v, g, pi,
         z = y * V_grad(y * (X_beta + offset), q=q) / n_samples
 
         gamma = X.T.dot(z) + 2 * lambd * beta
-        gamma = np.insert(gamma, 0, z.sum())
+        gamma = _prepend_gradient(np.insert, gamma, z.sum())
     else:
-        gamma = np.insert(_gradient[1], 0, _gradient[0])
+        gamma = _prepend_gradient(np.insert, _gradient[1], _gradient[0])
 
     # implictly compute P_inv @ gamma
 
@@ -679,9 +709,9 @@ def get_step_explicit(X, y, beta, offset, lambd, q, P_inv, X_beta=None, *,
         z = y * V_grad(y * (X_beta + offset), q=q) / n_samples
 
         gamma = X.T.dot(z) + 2 * lambd * beta
-        gamma = np.insert(gamma, 0, z.sum())
+        gamma = _prepend_gradient(np.insert, gamma, z.sum())
     else:
-        gamma = np.insert(_gradient[1], 0, _gradient[0])
+        gamma = _prepend_gradient(np.insert, _gradient[1], _gradient[0])
 
     if _solve is None:
         # Preserve standalone callers supplying an explicit inverse matrix.
@@ -697,7 +727,8 @@ def get_step_explicit(X, y, beta, offset, lambd, q, P_inv, X_beta=None, *,
 
 def _validate_q(q):
     """Validate the shared public loss exponent domain without coercing it."""
-    if (not isinstance(q, Real) or isinstance(q, (bool, np.bool_))
+    if ((type(q) is not int and type(q) is not float
+         and (not isinstance(q, Real) or isinstance(q, (bool, np.bool_))))
             or not np.isfinite(q) or q <= 0):
         raise ValueError('q must be a finite, strictly positive real scalar.')
 

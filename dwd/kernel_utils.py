@@ -1,16 +1,21 @@
 import numpy as np
 import warnings
+from inspect import getattr_static
+from operator import index
 from types import MethodType
 from joblib import parallel as _joblib_parallel
+from scipy.sparse import csr_array, csr_matrix, issparse
 from sklearn.metrics import pairwise as _sklearn_pairwise
 from sklearn.metrics.pairwise import pairwise_kernels
 
 from sklearn.utils.extmath import safe_sparse_dot
-from dwd._validation import ExactLabelClassifierMixin, _feature_count_error
+from dwd._validation import (_FeatureClassifierMixin, _PLAIN_INTEGER_TYPES,
+                             _feature_count_error, _validate_feature_schema)
 from sklearn.utils.validation import FLOAT_DTYPES, check_is_fitted
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils import check_array
 from dwd._fit_state import fit_with_cleanup
+from dwd._kernel_axes import check_kernel_axes, fitted_kernel_axes
 from dwd._guarded_rbf import OWNED_MODES
 from dwd._sparse_features import (canonical_sparse_features, promote_sparse_features,
                                   checked_prediction_basis, promote_cosine_query,
@@ -18,15 +23,38 @@ from dwd._sparse_features import (canonical_sparse_features, promote_sparse_feat
 
 _PREDICTION_BATCH_DEFAULT = object()
 _PREDICTION_JOBS_DEFAULT = object()
+
+
+class _DelegatedPredictionJobs(int):
+    """A two-worker limit identifying one outer prediction scope."""
+
+
 _GETERR, _GETERRCALL, _ERRSTATE = np.geterr, np.geterrcall, np.errstate
 _IMPORTED_PAIRWISE_KERNELS = pairwise_kernels
+_IMPORTED_KERNEL_PRODUCT = safe_sparse_dot
 _IMPORTED_JOB_COUNT = _joblib_parallel.effective_n_jobs
-_JOB_COUNTS = {cls: cls.effective_n_jobs for cls in
+_JOB_COUNTS = {cls: getattr_static(cls, 'effective_n_jobs') for cls in
                (_joblib_parallel.SequentialBackend, _joblib_parallel.ThreadingBackend,
                 _joblib_parallel.LokyBackend, _joblib_parallel.MultiprocessingBackend)}
 _GUARDED_RBF_V2 = ('guarded_sklearn_rel_v2', 'guarded_norm_sum_rel_v2')
 _GUARDED_RBF_MODES = ('guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1') + _GUARDED_RBF_V2
 _GUARDED_NORM_SUM_MODES = ('guarded_norm_sum_rel_v1', 'guarded_norm_sum_rel_v2')
+
+
+def _prediction_batch_width(size, integer_types=(int, np.integer)):
+    """Validate the same integer step that Python uses to partition the rows."""
+    if size is None:
+        return None
+    error = 'prediction_batch_size must be a positive integer or None.'
+    if isinstance(size, (bool, np.bool_)) or not isinstance(size, integer_types):
+        raise ValueError(error)
+    try:
+        width = index(size)
+    except TypeError as exc:
+        raise ValueError(error) from exc
+    if width <= 0:
+        raise ValueError(error)
+    return width
 
 
 def _validate_prediction_jobs(jobs):
@@ -40,29 +68,48 @@ def _validate_prediction_jobs(jobs):
 def _stock_job_backend(backend):
     kind = type(backend)
     return (kind in _JOB_COUNTS and kind is getattr(_joblib_parallel, kind.__name__, None)
-            and kind.effective_n_jobs is _JOB_COUNTS[kind]
+            and getattr(kind, 'effective_n_jobs', None) is _JOB_COUNTS[kind]
             and 'effective_n_jobs' not in vars(backend))
 
 
-def _stock_job_count(request, inherited):
+def _stock_job_count(request, inherited, backend=None):
     count = inherited if request is None else request
-    if isinstance(count, np.integer) and type(count) is count.dtype.type and count.dtype.kind in 'iu':
-        return int(count)
+    if isinstance(count, np.integer) and id(type(count)) in _PLAIN_INTEGER_TYPES:
+        count = request = int(count)
+    if backend is not None and type(count) is int and count < 0:
+        from ._kernel_workers import named_relative_width
+        width = named_relative_width(backend, count)
+        if width is not None:
+            return width
     return request
 
 
-def _kernel_job_request(request):
-    """Use Python integers for stock joblib CPU offsets and sklearn row indices."""
+def _kernel_job_request(request, *, resolve_relative=True):
+    """Normalize stock integer row indices and bound relative kernel widths."""
     if (pairwise_kernels is not _IMPORTED_PAIRWISE_KERNELS or
-            (request is not None and not isinstance(request, np.integer))):
+            (request is not None and not isinstance(request, np.integer)
+             and not (resolve_relative and type(request) is int and request < 0))):
         return request
     if (getattr(_sklearn_pairwise, 'effective_n_jobs', None) is not _IMPORTED_JOB_COUNT
             or _joblib_parallel.effective_n_jobs is not _IMPORTED_JOB_COUNT):
         return request
+    if request is None:
+        # Leave ordinary omitted widths to sklearn. Only a relative request
+        # or a NumPy integer in the enclosing context needs normalization.
+        config = getattr(getattr(_joblib_parallel, '_backend', None), 'config', None)
+        if config is None:
+            return None
+        if type(config) is dict:
+            inherited = config.get('n_jobs')
+            if not (isinstance(inherited, np.integer) or type(inherited) is int and inherited < 0):
+                return None
+    from ._kernel_workers import safe_backend_lookup
+    if not safe_backend_lookup():
+        return request
     backend, inherited = _joblib_parallel.get_active_backend()
     if not _stock_job_backend(backend):
         return request
-    return _stock_job_count(request, inherited)
+    return _stock_job_count(request, inherited, backend if resolve_relative else None)
 
 
 def _named_kernel_options(**options):
@@ -72,6 +119,30 @@ def _named_kernel_options(**options):
     if count is not request:
         options['n_jobs'] = count
     return options
+
+
+def _centered_query_scorer(plane, X, exact_sparse):
+    from ._linear_kernmd import check_arithmetic, check_finite_values
+    check_arithmetic()
+    if exact_sparse:
+        from ._kernmd_sparse import score_sparse_terms
+        def score(rows, basis):
+            return score_sparse_terms(plane, basis, rows)
+    elif X.dtype.kind in 'biuf':
+        check_finite_values(X.data if issparse(X) else X)
+        return canonical_sparse_features(X), plane.score
+    elif X.dtype.kind in 'Mm':
+        # Every temporal tick, including NaT, has a finite binary64 count.
+        def score(rows, basis):
+            return plane.score(rows.astype(np.float64), basis)
+    else:
+        # Named pairwise kernels convert other accepted coordinates, including
+        # numeric strings, to binary64. Validate before constant scoring.
+        def score(rows, basis):
+            working = check_array(rows, dtype=np.float64)
+            check_finite_values(working)
+            return plane.score(working, basis)
+    return X, score
 
 
 def _ambiguous_rbf_error():
@@ -107,7 +178,7 @@ def _fitted_guarded_rbf(policy, basis, query, **kwargs):
     return guarded_rbf(basis, query, mode=mode, **kwargs)
 
 
-class KernelClfMixin(ExactLabelClassifierMixin):
+class KernelClfMixin(_FeatureClassifierMixin):
     """
     Mixin for kernel classifiers.
     """
@@ -248,14 +319,26 @@ class KernelClfMixin(ExactLabelClassifierMixin):
         """
 
         check_is_fitted(self, ['dual_coef_', 'intercept_', 'classes_', '_Xfit'])
+        # Pair workers receive exact, unnamed arrays. This path needs no
+        # metadata validator when training was also positional.
+        if type(X) is not np.ndarray or getattr(self, 'feature_names_in_', None) is not None:
+            _validate_feature_schema(self, X)
         original_X = X
         kernel = getattr(self, 'kernel_', self.kernel)
-        if kernel == 'cosine':
-            X = promote_cosine_query(X, self._Xfit)
-        elif isinstance(kernel, str) and not callable(kernel) and kernel != 'precomputed':
-            X = promote_kernel_query(X, self._Xfit)
-        X = promote_sparse_features(X, force_float64=self._prediction_input_dtype == np.float64)
-        X = check_array(X, dtype=self._prediction_input_dtype, accept_sparse='csr')
+        plane = self._mean_prediction_plane() if hasattr(self, '_mean_difference') else None
+        exact_query = None
+        if plane is not None and issparse(X):
+            from ._kernmd_sparse import exact_sparse_query
+            exact_query = exact_sparse_query(X)
+        if exact_query is None:
+            if kernel == 'cosine':
+                X = promote_cosine_query(X, self._Xfit)
+            elif isinstance(kernel, str) and not callable(kernel) and kernel != 'precomputed':
+                X = promote_kernel_query(X, self._Xfit)
+            X = promote_sparse_features(X, force_float64=self._prediction_input_dtype == np.float64)
+            X = check_array(X, dtype=self._prediction_input_dtype, accept_sparse='csr')
+        else:
+            X = exact_query
         if getattr(self, 'kernel_', self.kernel) != 'precomputed':
             observed = X.shape[1]
             expected = self._Xfit.shape[1]
@@ -264,17 +347,51 @@ class KernelClfMixin(ExactLabelClassifierMixin):
         batch_size = (getattr(self, 'prediction_batch_size', None)
                       if prediction_batch_size is _PREDICTION_BATCH_DEFAULT
                       else prediction_batch_size)
-        if batch_size is not None and (isinstance(batch_size, (bool, np.bool_)) or
-                not isinstance(batch_size, (int, np.integer)) or batch_size <= 0):
-            raise ValueError('prediction_batch_size must be a positive integer or None.')
+        width = _prediction_batch_width(batch_size)
         jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
         if type(jobs) is not int or jobs != 1:
             jobs = _validate_prediction_jobs(jobs)
+        if plane is not None:
+            from ._linear_dispatch import fixed_inline_batches, observed_centered_kernel
+            exact_sparse = exact_query is not None
+            multiple = width is not None and width < X.shape[0]
+            if (multiple and type(X) in (np.ndarray, csr_array, csr_matrix)
+                    and X.dtype.kind in 'biufMm' and fixed_inline_batches(self)):
+                X, score = _centered_query_scorer(plane, X, exact_sparse)
+            else:
+                def score(rows, basis):
+                    # Slicing caller-owned input can change its numerical
+                    # evaluator, joblib configuration or named backend.
+                    matrix = observed_centered_kernel(self, rows, exact_sparse=exact_sparse)
+                    if matrix is None:
+                        working, centered_score = _centered_query_scorer(plane, rows, exact_sparse)
+                        return centered_score(working, basis)
+                    values = self._kernel_decision_product(matrix).ravel()
+                    if not np.isfinite(values).all():
+                        raise FloatingPointError('Nonfinite kernel decision values.')
+                    return values
+            if not multiple:
+                return score(X, self._Xfit)
+            scores = np.empty(X.shape[0])
+            for start in range(0, X.shape[0], width):
+                stop = min(start + width, X.shape[0])
+                scores[start:stop] = score(X[start:stop], self._Xfit)
+            return scores
         linear_kernel = None
-        if getattr(self, '_linear_kernel_context_', None) is not None:
+        linear_context = getattr(self, '_linear_kernel_context_', None)
+        if linear_context is not None:
             from .gen_kern_dwd import _linear_prediction_kernel
-            linear_kernel = _linear_prediction_kernel(self)
-        if batch_size is None or batch_size >= X.shape[0]:
+            multiple = width is not None and width < X.shape[0]
+            if multiple and linear_context[1]:
+                from .gen_kern_dwd import _fixed_linear_prediction_batches
+                if not _fixed_linear_prediction_batches(self, X):
+                    def linear_kernel(rows):
+                        # Slicing the query and scoring a previous batch can
+                        # change the backend, registry or effective filter.
+                        return (_linear_prediction_kernel(self) or self._compute_kernel)(rows)
+            else:
+                linear_kernel = _linear_prediction_kernel(self)
+        if width is None or width >= X.shape[0]:
             K = (linear_kernel or self._compute_kernel)(X)
             scores = self._kernel_decision_product(K)
             if not np.isfinite(scores).all():
@@ -291,11 +408,14 @@ class KernelClfMixin(ExactLabelClassifierMixin):
             if direct_kernel is None:
                 from ._prediction_norms import prepare_public_norm_kernel as prepare_norm_kernel
                 prepared_norm_kernel = prepare_norm_kernel(self, X, original_X)
-            starts = range(0, X.shape[0], batch_size)
+            starts = range(0, X.shape[0], width)
             if (jobs == 2 and prepared_norm_kernel is not None
-                    and type(batch_size) in (int, np.int32, np.int64)):
+                    and any(type(batch_size) is t for t in (int, np.int32, np.int64))):
                 from ._aligned_prediction import score_batches
-                if score_batches(self, X, original_X, prepared_norm_kernel, scores, starts):
+                options = ({'worker_limit': prediction_jobs}
+                           if type(prediction_jobs) is _DelegatedPredictionJobs else {})
+                if score_batches(self, X, original_X, prepared_norm_kernel, scores, starts,
+                                 **options):
                     return scores.ravel()
             for start in starts:
                 stop = min(start + starts.step, X.shape[0])
@@ -316,7 +436,6 @@ class KernelClfMixin(ExactLabelClassifierMixin):
         """Evaluate the training-by-query kernel using the fitted precision mode."""
         precision = getattr(self, 'prediction_precision_', 'ordinary')
         if getattr(self, 'affine_computation_', 'standard') == 'joint':
-            from scipy.sparse import issparse
             from ._affine_scores import affine_scores
             query = K.T
             if issparse(query) and query.format != 'csr':
@@ -330,7 +449,6 @@ class KernelClfMixin(ExactLabelClassifierMixin):
         if precision not in ('compensated', 'adaptive'):
             return safe_sparse_dot(K.T, self.dual_coef_.T,
                                    dense_output=True) + self.intercept_
-        from scipy.sparse import issparse
         from ._kernel_scores import compensated_kernel_matvec, adaptive_kernel_matvec
         matvec = compensated_kernel_matvec if precision == 'compensated' else adaptive_kernel_matvec
         query = K.T
@@ -365,7 +483,7 @@ class KernelClfMixin(ExactLabelClassifierMixin):
             Predicted class labels in query-row order.
         """
         score = self.decision_function
-        method = score.__func__ if type(score) is MethodType else None
+        method = score.__func__ if type(score) is MethodType and score.__self__ is self else None
         stock = method is _ORIGINAL_DECISION_FUNCTION
         if not stock:
             from .gen_kern_dwd import _ORIGINAL_CV_DECISION_FUNCTION
@@ -374,6 +492,7 @@ class KernelClfMixin(ExactLabelClassifierMixin):
             from .prediction import single_worker_prediction
             jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
             _validate_prediction_jobs(jobs)
+            _validate_feature_schema(self, X)
             with single_worker_prediction():
                 scores = score(X)
         elif prediction_jobs is _PREDICTION_JOBS_DEFAULT:
@@ -385,6 +504,8 @@ class KernelClfMixin(ExactLabelClassifierMixin):
         else:
             indices = scores.argmax(axis=1)
         return self.classes_[indices]
+
+    _schema_checked_predict = predict
 
 
 # Definition-time identities are intentionally independent of mutable class
@@ -402,6 +523,7 @@ class KernelScaler(TransformerMixin, BaseEstimator):
 
     Scales K_ij by n / sqrt(K_ii K_jj), so the resulting diagonal equals n.
     Both axes must index the training observations in their fitted order.
+    With pandas DataFrames, fit records each axis and transform checks its labels.
     A held-out query would need its own self-kernel value for this scaling.
     This operation neither centers features nor performs featurewise variance
     standardization. The historical normalization factor n is preserved.
@@ -416,27 +538,33 @@ class KernelScaler(TransformerMixin, BaseEstimator):
         """Record the positive diagonal of a square training kernel.
         Parameters
         ----------
-        K : numpy array of shape [n_samples, n_samples]
-            Kernel matrix.
+        K : array-like of shape (n_samples, n_samples)
+            Training kernel with both axes in the same observation order.
+            A DataFrame may use different row and column naming conventions.
         Returns
         -------
         self : returns an instance of self.
         """
-        K = check_array(K, dtype=FLOAT_DTYPES)
-        if K.shape[0] != K.shape[1]:
+        values = check_array(K, dtype=FLOAT_DTYPES)
+        if values.shape[0] != values.shape[1]:
             raise ValueError('KernelScaler requires a square training kernel.')
-        self.K_diag_ = np.diag(K).copy()
+        self.K_diag_ = np.diag(values).copy()
         if np.any(self.K_diag_ <= 0):
             raise ValueError('KernelScaler requires a strictly positive diagonal.')
-        self.n_features_in_ = K.shape[1]
+        axes = fitted_kernel_axes(K, values.shape)
+        if axes is not None:
+            self.training_axes_ = axes
+        self.n_features_in_ = values.shape[1]
         return self
 
     def transform(self, K, copy=True):
         """Apply the fitted diagonal scaling to a square kernel matrix.
         Parameters
         ----------
-        K : numpy array of shape (n_samples, n_samples)
+        K : array-like of shape (n_samples, n_samples)
             Kernel matrix with the same square shape and training-row order as in fit.
+            When fit and transform both receive DataFrames, their corresponding
+            row and column labels must match in order. Arrays are positional.
         copy : boolean, optional, default True
             If True, compute on a copy and preserve the supplied array,
             including when scaling raises. If False, reuse compatible writable
@@ -451,11 +579,14 @@ class KernelScaler(TransformerMixin, BaseEstimator):
         """
         check_is_fitted(self, 'K_diag_')
 
-        K = check_array(K, copy=copy, dtype=FLOAT_DTYPES)
+        values = check_array(K, copy=copy, dtype=FLOAT_DTYPES)
 
         n = len(self.K_diag_)
-        if K.shape != (n, n):
+        if values.shape != (n, n):
             raise ValueError('KernelScaler only supports kernels with the fitted square shape.')
+        if hasattr(self, 'training_axes_'):
+            check_kernel_axes(K, self.training_axes_)
+        K = values
         with np.errstate(over='ignore', under='ignore', divide='ignore', invalid='ignore'):
             s = 1.0 / np.sqrt(self.K_diag_ / n)
             if not np.isfinite(s).all() or np.any(s == 0):

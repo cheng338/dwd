@@ -65,7 +65,9 @@ and eigensystem. Loading restores both for compatible fits. The ordinary
 `GenDWDCV` uses the fold-preparation machinery across candidates. Implicit reuse
 can avoid repeated eigendecomposition; skipping unused explicit preparation
 avoids an additional eigensystem, but neither change removes the fit's dense
-feature-square storage requirement. Account for the complete search and refit,
+feature-square storage requirement. Each implicit candidate that reuses the
+fold eigensystem builds the augmented Gram matrix from its current training
+features to validate the eigenpairs. Account for the complete search and refit,
 not just one cached MM update, when comparing costs.
 
 When the represented penalty shift is zero, normally for `lambd=0`, fitting

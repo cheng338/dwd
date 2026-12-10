@@ -3,25 +3,24 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import cache
+from inspect import getattr_static
 from multiprocessing import parent_process
 import sys
 from threading import Barrier, current_thread, main_thread
 import warnings
 
-from joblib import cpu_count
-from joblib.parallel import BACKENDS, get_active_backend
 import numpy as np
 from sklearn import config_context, get_config
 from threadpoolctl import ThreadpoolController
 
 from . import _prediction_norms as norms
-from .kernel_utils import _ERRSTATE, _GETERR, _GETERRCALL, _stock_job_backend
-from .prediction import _SINGLE_WORKER, supports_threaded_prediction_v1
+from .kernel_utils import _ERRSTATE, _GETERR, _GETERRCALL
+from .prediction import _SINGLE_WORKER, _supports_threaded_kernel, single_worker_prediction
+from .runtime import available_worker_cpus, prediction_backend_allows_workers_v1
 
 
 _SHOWWARNING = getattr(warnings, '_showwarning_orig', warnings.showwarning)
 _FORMATWARNING = getattr(warnings, '_formatwarning_orig', warnings.formatwarning)
-_BACKENDS = tuple(BACKENDS[name] for name in ('loky', 'threading') if name in BACKENDS)
 
 
 def _standard_warning_output():
@@ -85,10 +84,10 @@ def _worker_ready(controller, barrier):
     return _native_one(controller) and _arithmetic_ok()
 
 
-def _ready_pool(pool, controller):
-    barrier = Barrier(2)
+def _ready_pool(pool, controller, workers):
+    barrier = Barrier(workers)
     try:
-        probes = [pool.submit(_worker_ready, controller, barrier) for _ in range(2)]
+        probes = [pool.submit(_worker_ready, controller, barrier) for _ in range(workers)]
         return all(future.result() for future in probes)
     except (OSError, RuntimeError):
         return False
@@ -113,23 +112,38 @@ def _bounded_readout(model):
             and abs(float(model.intercept_[0])) < sys.float_info.max / 8)
 
 
-def score_batches(model, query, original_query, prepared_kernel, scores, starts):
+def score_batches(model, query, original_query, prepared_kernel, scores, starts, *, worker_limit=None):
     """Return False to run the original serial loop with its prepared norms."""
-    if (_SINGLE_WORKER.get() or current_thread() is not main_thread() or parent_process() is not None
+    # Keep small multi-batch calls on the caller before worker admission.
+    # Static lookup avoids invoking a fitted attribute's descriptor.
+    basis = getattr_static(model, '_Xfit', None)
+    if type(basis) is not np.ndarray or basis.ndim != 2:
+        return False
+    basis_rows, features = basis.shape
+    pairs = starts.stop * basis_rows
+    if pairs <= 8_192 and pairs * features <= 131_072:
+        return False
+    two_batches = len(starts) == 2
+    if two_batches:
+        tail = starts.stop - starts.step
+        tail_pairs = tail * basis_rows
+        # Even a short tail can require repairs against every training row.
+        if 4 * tail <= starts.step and tail_pairs <= 128 and tail_pairs * features <= 16_384:
+            return False
+    scope = _SINGLE_WORKER.get()
+    if ((scope and worker_limit is not scope)
+            or current_thread() is not main_thread() or parent_process() is not None
             or type(query) is not np.ndarray or not query.flags.c_contiguous
             or not norms._same_dense_storage(query, original_query)
             or np.geterr is not _GETERR or np.geterrcall is not _GETERRCALL
             or np.errstate is not _ERRSTATE or np.geterrcall() is not None
             or not _standard_warning_output() or not _arithmetic_ok()
-            or not supports_threaded_prediction_v1(model)):
+            or not _supports_threaded_kernel(model)):
         return False
     policy = np.geterr()
-    backend, jobs = get_active_backend()
     if (policy['under'] != 'ignore' or any(v not in ('ignore', 'warn') for v in policy.values())
-            or type(backend) not in _BACKENDS or not _stock_job_backend(backend)
-            or backend.nesting_level != 0
-            or (jobs is not None and (type(jobs) is not int or jobs != 1))
-            or cpu_count() < 2 or not _bounded_readout(model)):
+            or not prediction_backend_allows_workers_v1(require_single_job=True)
+            or available_worker_cpus() < 2 or not _bounded_readout(model)):
         return False
     config = get_config()
     if config['assume_finite']:
@@ -138,7 +152,8 @@ def score_batches(model, query, original_query, prepared_kernel, scores, starts)
         controller = ThreadpoolController()
         if not _native_one(controller):
             return False
-        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='dwd-aligned-predict')
+        workers = 1 if two_batches else 2
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='dwd-aligned-predict')
     except (OSError, RuntimeError, MemoryError):
         return False
 
@@ -151,13 +166,19 @@ def score_batches(model, query, original_query, prepared_kernel, scores, starts)
     split = len(starts) // 2
     first = second = None
     try:
-        with pool:
-            if not _ready_pool(pool, controller):
+        # A callback on the caller can reenter prediction while it waits.
+        # Prevent a nested pool until every scoring thread has joined.
+        with single_worker_prediction(), pool:
+            if not _ready_pool(pool, controller, workers):
                 return False
-            first = pool.submit(copy_context().run, group, starts[:split])
-            second = pool.submit(copy_context().run, group, starts[split:])
-            # Observe exceptions in original block order.
-            first.result()
+            if two_batches:
+                second = pool.submit(copy_context().run, group, starts[split:])
+                copy_context().run(group, starts[:split])
+            else:
+                first = pool.submit(copy_context().run, group, starts[:split])
+                second = pool.submit(copy_context().run, group, starts[split:])
+                first.result()
+            # The first group has completed, so its exceptions take precedence.
             second.result()
     except MemoryError:
         # The pool has joined. Returning releases futures, tracebacks and

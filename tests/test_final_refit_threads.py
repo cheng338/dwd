@@ -290,7 +290,9 @@ class FinalRefitThreadTests(unittest.TestCase):
             before = counts()
             result = run_example(self.path, jobs=2)
             self.assertEqual(counts(), before)
-        self.assertEqual(result['work_summary']['fold_workers'], 2)
+        plan = result['work_summary']['cv_resource_plan']
+        self.assertEqual(plan['planned_workers'], 2)
+        self.assertIn(result['work_summary']['fold_workers'], (1, 2))
         identity = json.loads((self.path / 'identity.json').read_text())['payload']['identity']
         self.assertEqual(identity['native_threads'], 1)
         self.assertEqual({p['num_threads'] for p in identity['runtime']['native_pools']}, {1})

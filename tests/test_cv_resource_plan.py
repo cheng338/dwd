@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from dwd import runtime
+
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 sys.path.insert(0, str(EXAMPLES)) if str(EXAMPLES) not in sys.path else None
 import resumable_kernel_cv as example
@@ -43,15 +45,51 @@ class ResourcePlanTests(unittest.TestCase):
         self.assertEqual(example._worker_plan(8, 5, 1, .3, .1)['workers'], 2)
 
     def test_all_cpu_request_is_still_capped_by_folds(self):
-        with patch.object(example.os, 'cpu_count', return_value=32):
+        with patch.object(runtime, '_joblib_cpu_count', return_value=32), \
+             patch.object(runtime, '_affinity_cpu_count', return_value=32):
             self.assertEqual(example._worker_plan(-1, 5, 1, None, None)['workers'], 5)
             divided = example._worker_plan(-1, 5, 16, None, None)
             self.assertEqual(divided['workers'], 2)
             self.assertEqual(divided['nominal_compute_threads'], 32)
             self.assertEqual(divided['automatic_cpu_budget'], 32)
             self.assertEqual(example._worker_plan(4, 5, 16, None, None)['workers'], 4)
-        with patch.object(example.os, 'cpu_count', return_value=None):
-            self.assertEqual(example._worker_plan(-1, 5, 4, None, None)['workers'], 1)
+
+    def test_automatic_jobs_use_the_tighter_cpu_limit(self):
+        for joblib_limit, affinity_limit in ((3, 16), (16, 3)):
+            with self.subTest(joblib_limit=joblib_limit, affinity_limit=affinity_limit), \
+                 patch.object(runtime, '_joblib_cpu_count', return_value=joblib_limit), \
+                 patch.object(runtime, '_affinity_cpu_count', return_value=affinity_limit):
+                plan = example._worker_plan(-1, 5, 2, None, None)
+                self.assertEqual(plan['automatic_cpu_budget'], 3)
+                self.assertEqual(plan['workers'], 1)
+                self.assertEqual(example._worker_plan(-1, 1, 1, None, None)['workers'], 1)
+                self.assertEqual(example._worker_plan(-1, 5, 4, None, None)['workers'], 1)
+                self.assertEqual(example._worker_plan(-1, 0, 1, None, None)['workers'], 0)
+                self.assertEqual(example._worker_plan(-1, 5, 1, 8., 4.)['workers'], 2)
+
+    def test_explicit_jobs_skip_automatic_cpu_detection(self):
+        with patch.object(runtime, '_joblib_cpu_count', side_effect=AssertionError), \
+             patch.object(runtime, '_affinity_cpu_count', side_effect=AssertionError):
+            plan = example._worker_plan(4, 5, 2, None, None)
+            self.assertEqual(plan['workers'], 4)
+            self.assertIsNone(plan['automatic_cpu_budget'])
+
+    def test_unreadable_cpu_quota_uses_one_fold_worker(self):
+        import psutil
+
+        for denied in (PermissionError(), psutil.AccessDenied()):
+            with self.subTest(denied=type(denied)), \
+                 patch.object(runtime, '_affinity_cpu_count', return_value=8), \
+                 patch.object(runtime, '_joblib_cpu_count', side_effect=denied):
+                plan = example._worker_plan(-1, 5, 1, None, None)
+                self.assertEqual(plan['automatic_cpu_budget'], 1)
+                self.assertEqual(plan['workers'], 1)
+
+    def test_invalid_joblib_cpu_configuration_remains_an_error(self):
+        with patch.object(runtime, '_affinity_cpu_count', return_value=8), \
+             patch.dict(example.os.environ, LOKY_MAX_CPU_COUNT='invalid'):
+            with self.assertRaises(ValueError):
+                example._worker_plan(-1, 5, 1, None, None)
 
     def test_cli_forwards_budgets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -105,7 +143,10 @@ with threadpool_limits(3):
                    cv_memory_budget_mib=4000, cv_worker_memory_mib=2000,
                    final_native_threads=1)
     assert all(pool['num_threads'] == 3 for pool in threadpool_info())
-    assert parallel['work_summary']['fold_workers'] == 2
+    plan = parallel['work_summary']['cv_resource_plan']
+    assert plan['planned_workers'] == 2
+    assert 1 <= plan['workers'] == parallel['work_summary']['fold_workers'] <= 2
+    assert plan['nominal_compute_threads'] == plan['workers'] * 2
     assert parallel['work_summary']['native_threads_per_worker'] == 2
     assert all(p['num_threads'] == 1 for p in parallel['work_summary']['final_refit']['runtime']['native_pools'])
     assert serial['best_params'] == parallel['best_params']

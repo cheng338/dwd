@@ -23,6 +23,8 @@ from sklearn.utils.validation import (
     validate_data,
 )
 
+from ._label_array import _ClassLabelArray, preserve_class_labels
+
 
 _SKLEARN_NATIVE_FLOAT_DTYPES = frozenset(map(np.dtype, (np.float16, np.float32, np.float64)))
 
@@ -37,7 +39,7 @@ def _comparison_labels(y):
 def _sorted_class_labels(y):
     """Return sorted, distinct representatives in the training label dtype."""
     classes = np.unique(_comparison_labels(y))
-    return classes.astype(y.dtype) if y.dtype.kind == 'T' else classes
+    return classes.astype(y.dtype) if y.dtype.kind == 'T' else preserve_class_labels(classes)
 
 
 def _binary_class_error(name, classes, count):
@@ -63,7 +65,7 @@ def _feature_count_error(estimator, observed, expected):
                       f'is expecting {expected} features as input.')
 
 
-def _check_other_float_labels(y, *, discrete=False):
+def _check_other_float_labels(y):
     """Handle floating dtypes outside the set recognized by sklearn 1.6."""
     if y.dtype.kind != 'f' or y.dtype in _SKLEARN_NATIVE_FLOAT_DTYPES:
         return False
@@ -71,20 +73,30 @@ def _check_other_float_labels(y, *, discrete=False):
     # casts can erase distinctions between legitimate extended-precision IDs.
     if not np.isfinite(y).all():
         raise ValueError('Input y contains NaN or infinity.')
-    if discrete and not (y == np.trunc(y)).all():
-        raise ValueError('Unknown label type: continuous. Class labels must be discrete.')
     return True
 
 
 def _discrete_training_labels(y):
-    """Return a checked label vector suitable for nested sklearn classifiers."""
-    if _check_other_float_labels(y, discrete=True):
-        # A nested SVC checks its own target again. Supply exact native IDs
-        # when possible; for wider domains retain the original dtype and its
-        # classification support in the installed sklearn version.
-        y = _wide_integral_float_target(y, native_only=True)
-    else:
-        _reject_nat_training_labels(y)
+    """Check discrete class IDs in their represented precision."""
+    vector = y.ndim == 1 or y.ndim == 2 and y.shape[1] == 1
+    if y.dtype.kind == 'f' and vector:
+        if not np.isfinite(y).all():
+            raise ValueError('Input y contains NaN or infinity.')
+        if not (y == np.trunc(y)).all():
+            raise ValueError('Unknown label type: continuous. Class labels must be discrete.')
+        # Preserve the native integer representation previously supplied for
+        # extended or nonnative floating labels when their IDs fit.
+        if y.dtype not in _SKLEARN_NATIVE_FLOAT_DTYPES:
+            return _wide_integral_float_target(y, native_only=True)
+        return y
+    if vector and y.dtype.kind == 'O' and y.size:
+        # A pandas projection or a saved fit target can contain exact Python
+        # integers outside NumPy's integer range. These are discrete already.
+        values = np.asarray(y)
+        if type(values.flat[0]) is int and all(type(v) is int for v in values.flat):
+            if _integer_dtype(values.min(), values.max()) is object:
+                return y
+    _reject_nat_training_labels(y)
     check_classification_targets(_comparison_labels(y))
     return y
 
@@ -1327,7 +1339,11 @@ def _sequence_kind(value):
         return 'sequence'
     if isinstance(value, (str, bytes, bytearray, memoryview)):
         return None
-    cls = type(value)
+    return _indexed_sequence_kind(type(value))
+
+
+def _indexed_sequence_kind(cls):
+    """Classify positional containers without binding any instance protocol."""
     try:
         if issubclass(cls, (Mapping, UserString)):
             return None
@@ -1705,6 +1721,116 @@ def _nested_sparse_projection(levels, codes, carrier, visible, pd, array_fields,
                      'projected labels, or pass exact labels built from the stored scalars.')
 
 
+def _check_interface_mask(protocol):
+    if isinstance(protocol, dict) and dict.get(protocol, 'mask') is not None:
+        raise np.ma.MaskError('Masked pandas labels require explicit values before taking a dense snapshot.')
+
+
+def dense_arrow_storage_issue(array):
+    """Return 'masked' or 'nested' when an Arrow storage layout cannot certify dense row validity."""
+    pa = modules['pyarrow']
+    dtype = array.type
+    if array.null_count:
+        return 'masked'
+    if pa.types.is_dictionary(dtype):
+        # Every chunk has its own dictionary. A valid index can reference
+        # a null dictionary entry even if all indices are valid.
+        chunks = array.iterchunks() if isinstance(array, pa.ChunkedArray) else (array,)
+        for chunk in chunks:
+            issue = dense_arrow_storage_issue(chunk.dictionary)
+            if issue is not None:
+                return issue
+    elif not (pa.types.is_primitive(dtype) or pa.types.is_decimal(dtype) or pa.types.is_fixed_size_binary(dtype)
+              or dtype in (pa.string(), pa.large_string(), pa.binary(), pa.large_binary())
+              or hasattr(pa, 'string_view') and dtype in (pa.string_view(), pa.binary_view())):
+        return 'nested'
+    return None
+
+
+class UnsupportedArrowStorage(ValueError):
+    """Arrow child storage whose validity cannot be certified by a flat dense snapshot."""
+
+
+def _check_pandas_label_storage(array, pd):
+    """Check native validity without calling the vector's conversion or storage accessors."""
+    if type(array) in (np.ndarray, np.memmap) or array is None:
+        return
+    if isinstance(array, pd.MultiIndex):
+        # MultiIndex constructs tuple labels from parallel level/code arrays.
+        # Leave ordinary tuple-label eligibility to the classifier and scorer.
+        state = getattr_static(pd.MultiIndex, '__dict__').__get__(array)
+        for level in state.get('_levels', ()):
+            _check_pandas_label_storage(_stored_pandas_vector(level, pd), pd)
+        for codes in state.get('_codes', ()):
+            _check_pandas_label_storage(codes, pd)
+        return
+    if isinstance(array, pd.arrays.ArrowExtensionArray):
+        issue = dense_arrow_storage_issue(pd.arrays.ArrowExtensionArray.__arrow_array__(array))
+        if issue == 'masked':
+            raise np.ma.MaskError('Masked pandas labels require explicit class values.')
+        if issue == 'nested':
+            raise UnsupportedArrowStorage('Dense pandas class labels require flat Arrow scalar storage.')
+        return
+    if isinstance(array, (pd.arrays.IntegerArray, pd.arrays.FloatingArray, pd.arrays.BooleanArray)):
+        # A nullable array has two independent sources of validity. Its own
+        # bitmap can be all false while the data buffer is a NumPy MaskedArray.
+        state = getattr_static(pd.arrays.IntegerArray, '__dict__').__get__(array)
+        bitmap = state.get('_mask')
+        if isinstance(bitmap, np.ma.MaskedArray) or isinstance(bitmap, np.ndarray) and np.ndarray.any(bitmap):
+            raise np.ma.MaskError('Masked pandas labels require explicit class values.')
+        values = state.get('_data')
+    elif isinstance(array, pd.arrays.SparseArray):
+        values = getattr_static(pd.arrays.SparseArray, '__dict__').__get__(array).get('_sparse_values')
+    elif isinstance(array, pd.Categorical):
+        values = getattr_static(pd.Categorical, '_ndarray').__get__(array)
+        dtype = getattr_static(pd.Categorical, '_dtype').__get__(array)
+        index = getattr_static(pd.CategoricalDtype, '__dict__').__get__(dtype).get('_categories')
+        if isinstance(index, pd.Index):
+            levels = getattr_static(pd.Index, '__dict__').__get__(index).get('_data')
+            _check_pandas_label_storage(levels, pd)
+            # Numeric missing codes can collide with an observed NaN. Temporal
+            # and sparse text scoring retain their own missing-row domains.
+            if type(values) in (np.ndarray, np.memmap) and values.size and np.ndarray.min(values) < 0:
+                if type(index) is pd.RangeIndex or (type(index) is pd.Index and
+                        (type(levels) in (np.ndarray, np.memmap) or type(levels) is _pandas_extension_base(levels, pd))
+                        and levels.dtype.kind in 'biufc'):
+                    raise np.ma.MaskError('Masked pandas labels require explicit class values.')
+    elif isinstance(array, (pd.arrays.NumpyExtensionArray, pd.arrays.StringArray, pd.arrays.DatetimeArray,
+                            pd.arrays.TimedeltaArray, pd.arrays.PeriodArray)):
+        values = getattr_static(pd.Categorical, '_ndarray').__get__(array)
+    elif isinstance(array, pd.arrays.IntervalArray):
+        state = getattr_static(pd.arrays.IntervalArray, '__dict__').__get__(array)
+        _check_pandas_label_storage(state.get('_left'), pd)
+        _check_pandas_label_storage(state.get('_right'), pd)
+        return
+    else:
+        values = array
+    if isinstance(values, np.ma.MaskedArray):
+        raise np.ma.MaskError('Masked pandas labels require explicit class values.')
+
+
+def _stored_pandas_vector(y, pd):
+    """Find the physical vector before an opaque conversion can erase its validity."""
+    if isinstance(y, (pd.Series, pd.DataFrame)):
+        manager = getattr_static(pd.Series, '__dict__').__get__(y).get('_mgr')
+        if manager is None or not type(manager).__module__.startswith('pandas.core.internals.'):
+            return
+        arrays = manager.arrays
+        if len(arrays) != 1:
+            return
+        return arrays[0]
+    if isinstance(y, pd.Index) and not isinstance(y, pd.MultiIndex):
+        return getattr_static(pd.Index, '__dict__').__get__(y).get('_data')
+    return y
+
+
+def _observed_attribute(owner, name, selected):
+    value = getattr(owner, name)
+    if name == '__array_interface__' and selected.get('require_unmasked'):
+        _check_interface_mask(value)
+    return value
+
+
 def _observed_levels(levels, selected, pd, *, taken=False, trace_fields=False):
     """Observe the actual categorical take or cast, including its returned array."""
     base = pd.arrays.SparseArray
@@ -1733,7 +1859,7 @@ def _observed_levels(levels, selected, pd, *, taken=False, trace_fields=False):
             if array_fields is not None:
                 array_fields.add(name)
             try:
-                method = getattr(levels, name)
+                method = _observed_attribute(levels, name, selected)
             except AttributeError:
                 if name == '__array__':
                     selected['declined_levels'] = True
@@ -1795,11 +1921,13 @@ class _LevelReads:
         return len(self.index)
 
     def __getattr__(self, name):
-        value = getattr(self.index, name)
+        value = _observed_attribute(self.index, name, self.selected)
         if name == '_values':
             self.selected['levels'] = value
             pd = modules['pandas']
             base = pd.arrays.SparseArray
+            if self.selected['require_unmasked']:
+                _check_pandas_label_storage(value, pd)
             if isinstance(value, base) and (type(value) is not base or value.dtype.subtype.kind in 'MmO'
                     or _pandas_projection_kind(value, base, (*_ARRAY_PROTOCOLS, 'take', 'astype',
                                                              '_take_with_fill')) is not None):
@@ -1810,9 +1938,9 @@ class _LevelReads:
 
 
 class _CategoryReads:
-    def __init__(self, owner):
+    def __init__(self, owner, require_unmasked):
         self.owner = owner
-        self.selected = {}
+        self.selected = {'require_unmasked': require_unmasked}
 
     def __getattr__(self, name):
         value = getattr(self.owner, name)
@@ -1961,6 +2089,8 @@ def _iterated_labels(rows, visible, mode):
 
 
 def _read_taken_rows(rows, selected, pd):
+    if selected['require_unmasked']:
+        _check_pandas_label_storage(rows, pd)
     if isinstance(rows, (pd.api.extensions.ExtensionArray, list, tuple)):
         return _generic_array_reads(rows, selected)
     return rows
@@ -1970,7 +2100,7 @@ def _generic_array_reads(array, selected, *, follow_take=False):
     """Follow the actual NumPy protocol, retaining a selected sequence's rows."""
     class Reads:
         def __getattr__(self, name):
-            method = getattr(array, name)
+            method = _observed_attribute(array, name, selected)
             if name in ('to_numpy', 'astype'):
                 base = modules['pandas'].api.extensions.ExtensionArray
                 implementation = getattr_static(base, name)
@@ -1981,6 +2111,13 @@ def _generic_array_reads(array, selected, *, follow_take=False):
                 def take(*args, **kwargs):
                     return _read_taken_rows(method(*args, **kwargs), selected, modules['pandas'])
                 return take
+            if name == '__array__' and selected['require_unmasked']:
+                def convert(*args, **kwargs):
+                    result = method(*args, **kwargs)
+                    if isinstance(result, np.ma.MaskedArray):
+                        raise np.ma.MaskError('Masked pandas labels require explicit class values.')
+                    return result
+                return convert
             return method
 
         def __len__(self):
@@ -1999,8 +2136,8 @@ def _generic_array_reads(array, selected, *, follow_take=False):
     return Reads()
 
 
-def _generic_projection(array, carrier, pd, mode):
-    selected = {}
+def _generic_projection(array, carrier, pd, mode, as_array):
+    selected = {'require_unmasked': as_array is not np.asarray}
     reads = _generic_array_reads(array, selected)
     if carrier is array:
         projected = reads
@@ -2010,8 +2147,8 @@ def _generic_projection(array, carrier, pd, mode):
         base = pd.Series if isinstance(carrier, pd.Series) else pd.Index
         projected = _SelectedVector(reads, base)
     else:
-        return _FrameDataReads(carrier, pd, mode).labels()
-    visible = np.asarray(projected)
+        return _FrameDataReads(carrier, pd, mode, as_array).labels()
+    visible = as_array(projected)
     return _iterated_labels(selected['rows'], visible, mode) if 'rows' in selected else visible
 
 
@@ -2052,11 +2189,11 @@ def _observed_carrier(carrier, observer, pd):
     return container._from_mgr(shadow, axes=shadow.axes)
 
 
-def _storage_observer(array, pd, mode):
+def _storage_observer(array, pd, mode, require_unmasked):
     """Capture only operands selected by an inherited extension conversion."""
     category = isinstance(array, pd.Categorical)
     base = pd.Categorical if category else pd.arrays.SparseArray
-    selected = {}
+    selected = {'require_unmasked': require_unmasked}
 
     class Observer(base):
         def __len__(self):
@@ -2076,7 +2213,7 @@ def _storage_observer(array, pd, mode):
 
         def __getattribute__(self, name):
             try:
-                value = getattr(array, name)
+                value = _observed_attribute(array, name, selected)
             except AttributeError:
                 if name == '__array__':
                     selected['declined_array'] = True
@@ -2087,7 +2224,7 @@ def _storage_observer(array, pd, mode):
                     if name == '__array__' or category and name == 'astype':
                         def convert(*args, **kwargs):
                             if category:
-                                inputs = _CategoryReads(array)
+                                inputs = _CategoryReads(array, require_unmasked)
                                 inputs.selected['mode'] = mode
                                 result = implementation(inputs, *args, **kwargs)
                                 selected.update(inputs.selected)
@@ -2113,6 +2250,7 @@ def _storage_observer(array, pd, mode):
         # have an exact common representation, including all uint64 IDs.
         if (seed.sp_values.dtype.kind in 'biu' and type(seed.fill_value) is seed.sp_values.dtype.type
                 and getattr_static(array, '__array__', None) is getattr_static(base, '__array__')
+                and not (require_unmasked and _custom_fields(array, base, ('__array_interface__',)))
                 and not _custom_fields(array, base, ('__getattribute__', '__getattr__', 'fill_value', 'dtype',
                                                      'sp_values', 'sp_index', '_dtype', '_sparse_values',
                                                      '_sparse_index'))):
@@ -2121,11 +2259,11 @@ def _storage_observer(array, pd, mode):
     return observer, selected
 
 
-def _observed_projection(array, carrier, pd, mode):
-    observer, selected = _storage_observer(array, pd, mode)
+def _observed_projection(array, carrier, pd, mode, as_array):
+    observer, selected = _storage_observer(array, pd, mode, as_array is not np.asarray)
     if observer is None:
-        return np.asarray(carrier)
-    visible = np.asarray(_observed_carrier(carrier, observer, pd))
+        return as_array(carrier)
+    visible = as_array(_observed_carrier(carrier, observer, pd))
     return _observed_labels(array, carrier, selected, visible, pd, mode)
 
 
@@ -2229,14 +2367,16 @@ def _ordinary_sparse_frame_rows(plain, codes, manager, pd):
     return np.asarray(reference)
 
 
-def _selected_pandas_data(value, base, pd, mode):
+def _selected_pandas_data(value, base, pd, mode, as_array):
     data = value._data if base is pd.Index else value._values
+    if as_array is not np.asarray:
+        _check_pandas_label_storage(data, pd)
     carrier = _SelectedVector(data, base)
     if isinstance(data, (pd.Categorical, pd.arrays.SparseArray)):
-        return _observed_projection(data, carrier, pd, mode)
+        return _observed_projection(data, carrier, pd, mode, as_array)
     if isinstance(data, pd.api.extensions.ExtensionArray):
-        return _generic_projection(data, carrier, pd, mode)
-    return np.asarray(carrier)
+        return _generic_projection(data, carrier, pd, mode, as_array)
+    return as_array(carrier)
 
 
 def _check_dynamic_sparse_frame(frame, projected, pd, mode):
@@ -2347,13 +2487,13 @@ def _pandas_sequence_data(value):
 class _FrameDataReads:
     """Observe the inherited values property's actual manager.as_array call."""
 
-    def __init__(self, frame, pd, mode):
+    def __init__(self, frame, pd, mode, as_array):
         self.mode = mode
         self.frame = frame
         self.pd = pd
         self.reading_values = False
         self.witness = None
-        self.iteration = {}
+        self.iteration = {'require_unmasked': as_array is not np.asarray}
 
     def __getattr__(self, name):
         if name in ('_values', 'values'):
@@ -2362,6 +2502,8 @@ class _FrameDataReads:
             try:
                 data = getattr_static(self.pd.DataFrame, name).__get__(self)
                 if name == '_values' and isinstance(data, self.pd.api.extensions.ExtensionArray):
+                    if self.iteration['require_unmasked']:
+                        _check_pandas_label_storage(data, self.pd)
                     return _generic_array_reads(data, self.iteration)
                 return data
             finally:
@@ -2380,8 +2522,10 @@ class _FrameDataReads:
             data = value.arrays[0]
             if not isinstance(data, self.pd.api.extensions.ExtensionArray):
                 return method(*args, **kwargs)
+            if self.iteration['require_unmasked']:
+                _check_pandas_label_storage(data, self.pd)
             if isinstance(data, (self.pd.Categorical, self.pd.arrays.SparseArray)):
-                observer, selected = _storage_observer(data, self.pd, self.mode)
+                observer, selected = _storage_observer(data, self.pd, self.mode, self.iteration['require_unmasked'])
             else:
                 selected = self.iteration
                 observer = _generic_array_reads(data, selected)
@@ -2405,7 +2549,7 @@ class _FrameDataReads:
         return _observed_labels(data, carrier, selected, visible, self.pd, self.mode)
 
 
-def _pandas_projection(value, base, carrier, mode, *, extension=False):
+def _pandas_projection(value, base, carrier, mode, as_array, *, extension=False):
     pd = modules['pandas']
     sparse = extension and isinstance(value, pd.arrays.SparseArray)
     category = extension and isinstance(value, pd.Categorical)
@@ -2440,10 +2584,10 @@ def _pandas_projection(value, base, carrier, mode, *, extension=False):
         # pandas selects the conversion for the public carrier, including
         # the transposed storage of a two-dimensional extension block. Only
         # sparse and categorical storage needs recovery from a lossy default.
-        return None if kind is None else _generic_projection(value, carrier, pd, mode)
+        return None if kind is None else _generic_projection(value, carrier, pd, mode, as_array)
     if sparse or category:
         if cls is not base or kind is not None:
-            return _observed_projection(value, carrier, pd, mode)
+            return _observed_projection(value, carrier, pd, mode, as_array)
         return None
     if kind is None:
         return None
@@ -2462,17 +2606,17 @@ def _pandas_projection(value, base, carrier, mode, *, extension=False):
             continue
         inherited = name == '__array__' and _bound_implementation(protocol, value, base.__array__)
         if not inherited:
-            return np.asarray(SimpleNamespace(owner=value, **{name: protocol}))
+                return as_array(SimpleNamespace(owner=value, **{name: protocol}))
         if base is pd.DataFrame:
             custom_values = _custom_fields(value, base, ('_values', 'values'))
             dynamic_lookup = _custom_fields(value, base, ('__getattribute__',))
             if custom_values or dynamic_lookup:
-                visible = np.asarray(SimpleNamespace(owner=value, __array__=protocol))
+                visible = as_array(SimpleNamespace(owner=value, __array__=protocol))
                 if dynamic_lookup and not custom_values:
                     _check_dynamic_sparse_frame(value, visible, pd, mode)
                 return visible
-            return _FrameDataReads(value, pd, mode).labels()
-        return _selected_pandas_data(value, base, pd, mode)
+            return _FrameDataReads(value, pd, mode, as_array).labels()
+        return _selected_pandas_data(value, base, pd, mode, as_array)
     return _pandas_sequence_data(value)
 
 
@@ -2485,14 +2629,14 @@ def _pandas_extension_base(value, pd):
     return pd.api.extensions.ExtensionArray
 
 
-def _categorical_level_projection(array, carrier, pd, mode):
+def _categorical_level_projection(array, carrier, pd, mode, as_array):
     categories = array.categories
     legacy_frame = isinstance(carrier, pd.DataFrame) and getattr(carrier._mgr, 'blocks', None) is None
     cls = type(categories)
     if getattr(pd, cls.__name__, None) is not cls:
         base = next(t for t in cls.__mro__ if getattr(pd, t.__name__, None) is t)
         if _custom_fields(categories, base, ('_values', '_data', '__getattribute__', '__getattr__')):
-            return _observed_projection(array, carrier, pd, mode)
+            return _observed_projection(array, carrier, pd, mode, as_array)
     if isinstance(categories, (pd.RangeIndex, pd.MultiIndex)):
         return None
     levels = categories._values
@@ -2504,26 +2648,35 @@ def _categorical_level_projection(array, carrier, pd, mode):
     kind = _pandas_projection_kind(levels, base, (*protocols, 'astype' if legacy_frame else 'take'))
     if sparse and (type(levels) is not base or kind is not None
                    or levels.dtype.subtype.kind in 'Mm' and not _can_replay_temporal_fill(levels.fill_value, pd)):
-        return _observed_projection(array, carrier, pd, mode)
+        return _observed_projection(array, carrier, pd, mode, as_array)
     if kind is not None:
-        return _observed_projection(array, carrier, pd, mode)
+        return _observed_projection(array, carrier, pd, mode, as_array)
     return None
 
 
-def _wide_integral_float_target(values, *, native_only=False):
-    """Keep exact integer class IDs outside sklearn's signed target-check range."""
-    if not values.size or not (values.ndim == 1 or values.ndim == 2 and values.shape[1] == 1):
-        return values
+def _wide_integral_float_bounds(values):
+    """Return integer bounds for a floating label vector outside sklearn's signed cast range."""
+    if (values.dtype.kind != 'f' or not values.size
+            or not (values.ndim == 1 or values.ndim == 2 and values.shape[1] == 1)):
+        return None
     low, high = values.min(), values.max()
     if np.isfinite(low) and np.isfinite(high):
         low, high = int(low), int(high)
         bounds = np.iinfo(int)
         if (low < bounds.min or high > bounds.max) and (values == np.trunc(values)).all():
-            dtype = _integer_dtype(low, high)
-            if dtype is object:
-                return values if native_only else _integral_target(values)
-            return values.astype(dtype)
-    return values
+            return low, high
+    return None
+
+
+def _wide_integral_float_target(values, *, native_only=False):
+    """Keep exact integer class IDs outside sklearn's signed target-check range."""
+    bounds = _wide_integral_float_bounds(values)
+    if bounds is None:
+        return values
+    dtype = _integer_dtype(*bounds)
+    if dtype is object:
+        return values if native_only else _integral_target(values)
+    return values.astype(dtype)
 
 
 def _projected_pandas_target(projected, mode, *, selected=False):
@@ -2556,8 +2709,21 @@ def _projected_pandas_target(projected, mode, *, selected=False):
     return _label_source_and_target(projected, mode)
 
 
-def _label_source_and_target(y, mode):
+class _ScoringObservations:
+    """Captured operands for accuracy and per-class reporting on the same rows."""
+
+    def __init__(self, rows, target, report):
+        self.rows, self.target, self.report = rows, target, report
+
+    @property
+    def shape(self):
+        return self.target.shape
+
+
+def _label_source_and_target(y, mode, *, pandas_array=None, checked_storage=None):
     """Keep the represented source for paired equality and normalize it once."""
+    if type(y) is _ScoringObservations and mode == 'score':
+        return y.rows, y.target
     if isinstance(y, (list, tuple)):
         y = _sequence_representation(y)
         if isinstance(y, (list, tuple)):
@@ -2568,16 +2734,21 @@ def _label_source_and_target(y, mode):
         pandas_target = pd is not None and isinstance(
             y, (pd.Series, pd.Index, pd.DataFrame, pd.api.extensions.ExtensionArray))
         if pandas_target:
+            if pandas_array is None:
+                pandas_array = np.asarray
             outer = (pd.Series if isinstance(y, pd.Series) else pd.Index if isinstance(y, pd.Index)
                      else pd.DataFrame if isinstance(y, pd.DataFrame) else None)
-            projected = _pandas_projection(y, outer, y, mode) if outer is not None else None
+            projected = _pandas_projection(y, outer, y, mode, pandas_array) if outer is not None else None
             if projected is not None:
                 return _projected_pandas_target(projected, mode, selected=True)
             storage = _pandas_target_array(y, include_boxed=True)
+            if pandas_array is not np.asarray and storage is not checked_storage:
+                _check_pandas_label_storage(storage, pd)
             if storage is not None and not isinstance(storage, np.ndarray):
-                projected = _pandas_projection(storage, _pandas_extension_base(storage, pd), y, mode, extension=True)
+                projected = _pandas_projection(storage, _pandas_extension_base(storage, pd), y, mode,
+                                               pandas_array, extension=True)
                 if projected is None and isinstance(storage, pd.Categorical):
-                    projected = _categorical_level_projection(storage, y, pd, mode)
+                    projected = _categorical_level_projection(storage, y, pd, mode, pandas_array)
             if projected is not None:
                 return _projected_pandas_target(projected, mode, selected=True)
             target = _pandas_array_target(y, storage, pd, mode)
@@ -2789,10 +2960,12 @@ def _temporal_comparison_targets(observations, peer):
             boxed = _selected_boxed_temporal_target(rows, 'observations')
             if boxed is not None:
                 observations = boxed
-    elif (type(peer) is np.ndarray and peer.dtype.kind == 'O'
+    elif (type(peer) in (np.ndarray, _ClassLabelArray) and peer.dtype.kind == 'O'
           and (isinstance(observations, _SelectedTemporalObservations)
                or isinstance(observations, np.ndarray) and np.ndarray.dtype.__get__(observations).kind in 'Mm')):
-        boxed = _selected_boxed_temporal_target(peer, 'observations')
+        # The fitted-label view changes serialization only. Its object slots
+        # contain the same temporal representatives as the base array.
+        boxed = _selected_boxed_temporal_target(np.asarray(peer), 'observations')
         if boxed is not None:
             peer = boxed
     return observations, peer
@@ -2947,6 +3120,16 @@ def _accuracy_targets(prepared_truth, y_pred):
             if np.isfinite(floats).all() and (floats == np.trunc(floats)).all():
                 matches = _mixed_id_matches(integers, floats, float_source)
                 return np.ones_like(matches), matches
+        elif truth.dtype.kind in 'biuf' and predictions.dtype.kind in 'biuf':
+            # Compare discrete IDs directly when sklearn's integer cast cannot
+            # represent them. The mixed 64-bit integer case above needs its own
+            # exact comparison because promotion to float can merge adjacent IDs.
+            if ((_wide_integral_float_bounds(truth) and _integral_id_kind(predictions))
+                    or (_wide_integral_float_bounds(predictions) and _integral_id_kind(truth))):
+                left, right = column_or_1d(truth), column_or_1d(predictions)
+                check_consistent_length(left, right)
+                matches = left == right
+                return np.ones_like(matches), matches
     # sklearn attaches dtype metadata while checking class labels. NumPy's
     # variable-width strings cannot carry that metadata. Object arrays
     # keep the original string values, including trailing NULs.
@@ -3092,17 +3275,86 @@ def _reject_nat_training_labels(y):
         raise ValueError('Training labels contain NaT.')
 
 
+def normalize_feature_frame(X, *, names_only=False):
+    """Normalize string subclasses in pandas column labels for scikit-learn.
+
+    Inputs without such labels pass through. For a DataFrame subclass that
+    needs normalization, return its numeric conversion in a float64 frame
+    with a positional row index. Use the result for feature validation.
+    With names_only=True the result is for metadata checks only. This mode
+    never requests the frame's numeric values. The input is left untouched.
+    """
+    pd = modules.get("pandas")
+    if pd is None or not isinstance(X, pd.DataFrame):
+        return X
+    columns = X.columns
+    if isinstance(columns, (pd.RangeIndex, pd.MultiIndex)):
+        return X
+    labels = columns.to_numpy(dtype=object, copy=False)
+    if not any(type(label) is not str and isinstance(label, str) for label in labels):
+        return X
+    # str(np.str_(...)) can strip trailing NULs. Read the text payload directly.
+    names = pd.Index([str.__str__(label) if isinstance(label, str) else label
+                      for label in labels], dtype=object, tupleize_cols=False)
+    if names_only:
+        return pd.DataFrame(np.empty((0, len(names))), columns=names)
+    if type(X) is pd.DataFrame:
+        frame = pd.DataFrame(X, copy=False)
+        frame.columns = names
+        return frame
+    # Preserve a subclass's numerical conversion before attaching its schema.
+    values = check_array(X, dtype=np.float64, ensure_all_finite=False)
+    return pd.DataFrame(values, columns=names, copy=False)
+
+
+def _validate_feature_schema(estimator, X, *, reset=False):
+    """Bind or compare column names before numerical validation consumes X."""
+    if type(X) is np.ndarray and not hasattr(estimator, 'feature_names_in_'):
+        return
+    # The numerical validators already enforce rank and width, including the
+    # training-reference width for precomputed kernels and older fitted models.
+    validate_data(estimator, normalize_feature_frame(X, names_only=True), reset=reset,
+                  skip_check_array=True, ensure_2d=False)
+    if reset and hasattr(estimator, 'feature_names_in_'):
+        estimator.feature_names_in_ = estimator.feature_names_in_.copy()
+
+
+class _FeatureClassifierMixin(ExactLabelClassifierMixin):
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Old state may still contain the complete representatives. In that
+        # case a subsequent save or worker prediction can preserve them.
+        classes = vars(self).get('classes_')
+        if type(classes) is np.ndarray and classes.dtype.kind == 'O':
+            vars(self)['classes_'] = preserve_class_labels(classes)
+
+    def score(self, X, y, sample_weight=None):
+        """Return accuracy, checking named input before a custom predictor."""
+        if (type(self).__getattribute__ is not object.__getattribute__
+                or getattr_static(self, 'predict') is not type(self)._schema_checked_predict):
+            _validate_feature_schema(self, X)
+        return super().score(X, y, sample_weight=sample_weight)
+
+
 def _validate_prepared_X_y(X, y, *, estimator=None, **kwargs):
     """Validate a single classifier target and retain its original labels."""
-    if isinstance(y, np.ndarray) and y.dtype.kind == 'T':
-        # Older NumPy versions reject StringDType in sklearn's floating-dtype
-        # query. Validate features normally and preserve the string scalars
-        # and their missing-value policy for the estimator's label checks.
+    check_labels = y is not None and (
+        type(y) is not np.ndarray or y.dtype.kind == 'f')
+    if check_labels or (isinstance(y, np.ndarray) and y.dtype.kind == 'T'):
+        # Validate features normally while preserving the target's dtype.
+        # Older NumPy versions reject StringDType in sklearn's float query.
         if estimator is None:
-            X = check_array(X, **kwargs)
+            X = check_array(X, input_name='X' if check_labels else '', **kwargs)
         else:
             X = validate_data(estimator, X, **kwargs)
         y = column_or_1d(y, warn=True)
+        if check_labels and y.dtype.kind == 'f':
+            # A sum of finite class IDs can overflow in both directions.
+            # Let sklearn finish its elementwise check under strict NumPy settings.
+            with np.errstate(invalid='ignore'):
+                assert_all_finite(y, input_name='y')
+        elif check_labels and y.dtype.kind != 'T':
+            assert_all_finite(y, input_name='y')
         check_consistent_length(X, y)
         return X, y
     if estimator is None:

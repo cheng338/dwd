@@ -186,6 +186,17 @@ def _rbf_from_validated_features(X, Y, gamma, block_size, *, preserve_errors=Fal
             y_stop = min(y_start + tile_rows, Y.shape[0])
             distances = (cdist(X[x_start:x_stop], Y[y_start:y_stop],
                                metric='sqeuclidean') if dense else None)
+            # Select ordinary dense arithmetic once for the entire tile.
+            if dense and preserve_errors is False:
+                for i in range(x_start, x_stop):
+                    for j in range(y_start, y_stop):
+                        distance = float(distances[i-x_start, j-y_start])
+                        if not math.isfinite(distance) or distance <= small_distance:
+                            value = _exceptional_kernel(X, i, Y, j, gamma_fraction)
+                        else:
+                            value = math.exp(-(gamma * distance))
+                        output[i, j] = value
+                continue
             for i in range(x_start, x_stop):
                 for j in range(y_start, y_stop):
                     distance = (float(distances[i-x_start, j-y_start])

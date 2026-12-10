@@ -1230,6 +1230,38 @@ class _ScatteringBackend(ParallelBackendBase):
         self.pool.shutdown()
 
 
+class _TaggedFeatures(np.ndarray):
+    def __array_finalize__(self, source):
+        self.tag = getattr(source, 'tag', None)
+
+    def __reduce_ex__(self, protocol):
+        return _restore_tagged_features, (np.asarray(self), self.tag)
+
+
+def _restore_tagged_features(data, tag):
+    features = data.view(_TaggedFeatures)
+    features.tag = tag
+    return features
+
+
+def _score_feature_tag(estimator, X, y):
+    assert type(X) is _TaggedFeatures
+    assert type(X.tag) is np.str_ and str.endswith(X.tag, '\0')
+    return 1.
+
+
+def test_external_backend_preserves_boxed_state_on_numeric_feature_subclass():
+    y = np.arange(8)
+    X = _restore_tagged_features(y[:, None], np.str_('key\0'))
+    backend = _ScatteringBackend(X)
+    search = GridSearchCV(DummyRegressor(), {}, cv=KFold(2), n_jobs=2,
+                          scoring=_score_feature_tag, error_score='raise')
+    with parallel_config(backend=backend):
+        fit_shared_fold_search(search, X, y)
+    assert backend.transfers == 0
+    assert search.best_score_ == 1.
+
+
 class _ResourceScore(_ScorePropertyFolds):
     def __call__(self, estimator, X, y, *, sample_weight=None):
         assert self.search.resource.is_worker

@@ -867,6 +867,34 @@ with open("prepared.pkl", "rb") as stream:
     model = pickle.load(stream)
 ```
 
+For named kernels delegated to standard scikit-learn and joblib dispatch,
+`kernel_kws={'n_jobs': -1}` uses the CPUs available to the process under
+affinity and joblib limits. `-2` leaves one of those CPUs free, with a minimum
+of one worker. The same calculation applies when the kernel inherits a negative
+count from `parallel_config`. A one-CPU budget or an OS access error reading
+the limit selects one worker. Explicit positive requests, custom dispatch
+hooks and joblib's sequential and nested fallbacks keep their usual behavior.
+This kernel setting applies during fitting and prediction, including when a
+Laplacian model scores queries with the default `prediction_jobs=1`.
+`dwd.runtime.named_kernel_worker_count_v1(n_jobs=None)` reports the current
+worker count for standard named-kernel dispatch. It returns `None` when the
+dispatcher or worker option has custom behavior. Recheck the count when
+entering a different worker, backend or affinity context.
+
+For centered linear `KernMD`, a registered joblib factory can control both
+the default backend and the executor used for kernel blocks. With a recognized
+scikit-learn dispatcher, each real backend selection determines how that
+kernel is evaluated. Inline execution retains centered arithmetic, including
+when forming the raw Gram matrix would overflow. Threaded execution uses
+the registered executor's actual block values and propagates its errors.
+Prediction keeps these decisions at the original query-batch boundaries.
+If a replacement changes the dispatcher's threaded calculation, a verified
+serial branch can still use centered arithmetic when DWD can establish that
+one worker will run it. When determining the width would call a custom backend,
+DWD runs the installed evaluator for that batch, preserving its Gram values,
+callbacks and exceptions. On large-offset data those Gram values can produce
+different scores from direct centering.
+
 For a new `KernGDWD(kernel='linear')` fit that constructs its own matrix,
 changing the joblib worker count can change which evaluator computes the
 query kernel. If both job counts select the standard linear kernel, prediction
@@ -874,11 +902,25 @@ uses the requested count. If only the fit-time evaluator can be verified,
 prediction can reuse it within the current worker budget. Otherwise it raises
 before scoring. In that case, predict with the original worker count or refit
 with a matrix callable that implements the intended kernel.
-With ordinary keyword dictionaries, fitted models retain the effective
-worker count even when scikit-learn's keyword filter is unfamiliar. When a
-recognized filter passes or drops kernel options during fitting, prediction
-replays those bindings if the allowlist changes, including at the original
-worker count.
+With an ordinary keyword dictionary and a custom evaluator registered as
+`linear`, DWD records the worker count actually used by a recognized
+scikit-learn dispatcher. A threaded call makes a second lookup to
+partition the kernel matrix. If a stateful backend returns different counts,
+prediction must match both. Prediction also replays the kernel keywords
+passed during fit if scikit-learn's filter changes. These checks apply to each
+query batch and survive serialization. If a registered metric selects another
+joblib backend while scoring a batch, the next batch checks the width chosen
+by that backend. This also applies to stock-fitted models when the named
+metric changes later, including a change made while slicing a sparse query.
+A replacement selector can run at the recorded scalar count
+when the active joblib context establishes that count independently. A custom
+backend with an opaque count or a selector that cannot replay recorded keyword
+bindings requires the matrix-callable alternative described above.
+For a standard linear kernel, DWD can leave the count unrecorded when a
+separate lookup would activate a custom backend. Prediction then verifies
+the standard evaluator and its keyword bindings. A replacement dispatcher
+can execute during fit without exposing its worker counts. If prediction
+cannot verify the fitted operator, it raises before returning scores.
 Custom estimator methods and custom keyword mappings retain their own public
 evaluation behavior. This includes an `OrderedDict` with instance overrides
 and a dictionary with custom key types. A new fit delegates these options to
@@ -921,7 +963,22 @@ Two workers can score separate groups of existing batches when an eligible
 stock binary Gaussian fit receives a C-contiguous dense float64 query in its
 original storage. The original batch boundaries, including any partial last
 batch, determine the work on each thread. Each worker writes its own result
-rows. Without at least two batches the call stays serial.
+rows. `prediction_jobs` sets a maximum. A single batch stays on the caller.
+If selecting the active joblib backend would invoke an application factory,
+DWD scores on the caller and leaves that factory idle.
+With multiple batches, DWD keeps small calls on the caller when both the total
+number of query–basis pairs and the number of pair–feature coordinates are small.
+With exactly two batches, a short tail covering few pairs and coordinates can
+also qualify for serial scoring. When two threads are used, the caller scores
+the first batch and a helper scores the second.
+For example, a one-row tail against a 512-row basis can use both threads.
+With 1,024 ordinary rows followed by one row, explicit `prediction_jobs=1`
+can be faster. Compare settings on representative data. A single query row
+can require expensive distance repairs against many training rows.
+
+The scheduler checks joblib's CPU budget and process affinity on Windows
+and Linux. With one available CPU or an OS access error reading the limit,
+the caller scores every batch.
 
 The two-worker path requires one native thread per worker and respects an
 existing outer parallel context. For example, with a fitted Gaussian model:
@@ -935,7 +992,12 @@ with threadpool_limits(limits=1):
 
 The call checks native threading and arithmetic before dispatch. Sparse or
 converted inputs, custom kernels, supported callbacks and unsuitable runtime
-settings use the serial path. Both kernel blocks can occupy memory at once.
+settings use the serial path. Replacing NumPy's `einsum` dispatcher or changing
+the operand selector's or numerical implementation's keyword defaults keeps
+scoring on the caller. DWD identifies the dispatcher when its prediction
+module loads and checks the selector's identity on the first request that
+requires it. If it cannot identify either, it uses caller-thread scoring
+for the lifetime of the loaded module. Both kernel blocks can occupy memory at once.
 If a worker runs out of memory, the call joins the workers and retries the
 original batches serially. Pool startup, the number and balance of the batches,
 and numerical library threading all affect the timing.
@@ -962,9 +1024,245 @@ the estimator. The guarded kernel arithmetic and repair checks are unchanged.
 This internal reduction in repeated validation adds no public option and does
 not imply that batching is faster for every workload.
 
+### Replaying a saved model with a custom threading backend
+
+When a saved named-linear model restores a fitted kernel option, its name can
+coincide with a positional parameter of scikit-learn's block writer. DWD
+handles this automatically on its verified stock threading path, including
+when a backend only reports completed batches and uses that same path. A custom
+configuration hook can select the final writer on the worker. Stock replay
+checks that selected writer when it executes the block. If a task packages
+the positional operands in a one-shot iterable, the worker unpacks it once.
+DWD can then recognize the original block by its live numerical operands.
+Here the backend is the one that runs scikit-learn's pairwise kernel blocks.
+An outer scheduler that only dispatches CV folds or ensemble votes has no
+kernel blocks to prepare. A custom backend that controls block submission or
+execution receives the original configured tasks by default. This includes a
+backend that supplies an already running pool.
+Its workers may have captured application callbacks during startup. If the
+backend forwards the colliding call directly,
+Python can raise `TypeError: ... got multiple values for argument 'dense_output'`.
+
+#### Using a logging backend
+
+If your backend overrides submission to log work and can forward an adapted
+callable, use `kernel_replay()` around the prediction. A saved model with
+recorded kernel options needs no refit. The same scope works around
+`decision_function` and around a pipeline.
+
+```python
+from dwd.prediction import kernel_replay
+
+with kernel_replay():
+    labels = pipeline.predict(X)
+```
+
+With the opt-in, a backend can see an adapted callable in its submitted
+batch. A replacement executor that consumes delayed records can receive a
+view of the original record. It can retain the view and unpack it later.
+At unpacking, it gets the current callable, arguments and options, including
+edits made to a buffered record. A backend can take a shallow copy or a full
+slice of an ordinary list or `collections.UserList` task. On an independent
+snapshot, `fn, args, options = snapshot` and `fn = snapshot.pop(0)` both
+provide the callable to forward. Subsequent slot assignments to the original
+leave the snapshot intact. A tracing `UserList` constructor can make its own
+copies of the arguments or options while keeping the callable in its usual
+position. The executor receives those arguments and options from the snapshot.
+If a constructor can substitute a separate job with the same callable and
+layout, only the backend knows which job it selected. Use the explicit
+handoff below and pass `source=None` for that separate job.
+
+DWD can return a view over either an independent snapshot or one that
+shares storage with another job. The view supplies the adapted callable
+when the executor reads it. A separate job using the same storage keeps
+its original callable. A backend that needs a concrete container type,
+reorders fields, replaces the callable, or uses a custom method to extract
+it can finish those operations on the original and hand off the final
+callable as shown below.
+An inner `with kernel_replay(enabled=False):`
+selects the default behavior for that call. Leaving either scope restores the
+previous setting, including after an exception.
+
+The executor must forward the adapted callable for corrected execution.
+Unpacking the view with `fn, args, options = record` exposes that callable
+even when the delayed factory created a custom container. An executor that
+uses a container's own methods to extract fields, or requires its concrete
+type or identity, can finish its edits on the original and use the
+callable handoff below. The scoped view retains the original record until the
+executor releases the view, including records with destructors or weak-reference
+observers. Materializing a record with `tuple(record)` preserves the source's
+normal size callbacks and exceptions.
+
+#### Integrating replay in a backend
+
+If your backend looks up tasks by identity or edits them, keep the default
+policy and call the handoff helper in the backend. Users can then call
+`predict` and `decision_function` without a `kernel_replay()` scope.
+Use `prepare_kernel_replay` on each finished batch after the last callback
+that needs the originals. In this example the backend observes ordinary
+joblib task triples before passing the batch to its parent.
+
+```python
+import logging
+from joblib.parallel import ThreadingBackend
+from dwd.prediction import prepare_kernel_replay
+
+
+class TracingBackend(ThreadingBackend):
+    def submit(self, batch, callback=None):
+        for task, _, _ in batch.items:
+            logging.getLogger(__name__).debug("Submitting %r", task)
+        prepared = prepare_kernel_replay(batch, executor=self.parallel)
+        return super().submit(prepared, callback=callback)
+```
+
+Call the helper during submission while the prediction is active. It accepts
+joblib's standard batch and the executor DWD created for the pairwise call.
+Joblib normally stores the final jobs in a list. A backend can also freeze
+them in a tuple. If the backend builds its jobs from a custom iterable, it
+chooses when to consume that iterable and supplies its finished jobs in a
+plain list or tuple at handoff. Keep source tokens aligned with those jobs.
+For an ordinary joblib backend this is `self.parallel`. The helper checks
+the registered callable and the live operands of its numerical block. You
+can edit options in place or change the worker configuration before the
+handoff. Replay uses the writer, options and
+configuration selected for the final task.
+
+If a custom executor delegates to a separate `Parallel` instance, the backend's
+`self.parallel` refers to the inner instance. Pass the outer executor to the
+handoff. For example, the outer executor can set
+`self.inner.replay_owner = self` when it creates its inner instance. The backend
+can then call `prepare_kernel_replay(batch, executor=self.parallel.replay_owner)`.
+A backend that cannot obtain that owner can use the prediction scope if it
+forwards adapted callables. The helper leaves batches from an unrecognized
+executor as supplied.
+
+An executor overriding `Parallel.__call__` receives the raw delayed records.
+For the handoff, its delayed factory can return a three-item list or tuple,
+including a subclass that inherits the built-in iterator, or an ordinary
+`collections.UserList` backed by a plain three-item list. A list or tuple subclass can
+carry trace metadata and still reach the executor as the original object.
+If a raw record customizes iteration, a `UserList` uses custom storage, or
+the executor delegates to a configuration hook that copies or replaces the
+original callable, use `kernel_replay_sources` to obtain a source token for
+the final job. This also works when an argument has no identifiable numerical
+block. The token lets the original callable, arguments and options be released
+at their usual time. Pass the incoming iterable directly to that
+helper. It yields each original record alongside its token. The executor
+can inspect the record, unpack it once, and let it go at the usual time.
+
+```python
+from dwd.prediction import kernel_replay_sources, prepare_kernel_replay_callable
+
+# Inside the outer executor's __call__(self, tasks)
+for record, source in kernel_replay_sources(tasks, executor=self):
+    observe_original(record)
+    fn, args, options = finish_job(record)
+    fn = prepare_kernel_replay_callable(fn, executor=self, source=source)
+    submit(fn, args, options)
+```
+
+Here `finish_job` and `submit` are the backend's own operations. The backend
+can unpack a custom container, destructively remove its fields, select a
+writer, or change its arguments. Keep the source with its job if the backend
+reorders work. After the last observer that needs the original callable,
+prepare the selected callable and dispatch it once. `source=None` passes
+independent work through unchanged. This handoff also works on a worker if
+it selects the final callable while the original prediction is active.
+When adding a custom execution wrapper, prepare the selected writer or
+scikit-learn callable first, then give it to the wrapper. Python code that
+extracts and invokes the original writer uses that writer's native binding.
+
+After the last callback that needs the original, pass the token in the matching
+position in `original_tasks`. The token is valid during this prediction. An
+unrelated input iterable or an unrecognized executor yields `None` for each
+source. An executor that only unpacks and forwards records can also use the
+prediction scope.
+
+If the backend rebuilds a task record or replaces its callable or either
+argument container, save the three original
+components of each task before the edit, for example with
+`originals = [tuple(item) for item in batch.items]`. After editing, call
+`prepare_kernel_replay(batch, executor=self.parallel, original_tasks=originals)`. Keep the originals
+in the same order as the final tasks. If you add a separate job, insert
+`None` in its position, including when that job reuses another task's inputs.
+Each supplied original identifies a task already registered by the prediction.
+For a backend receiving an opaque configured callable or opaque operands,
+capture sources on entry to its native joblib submission, before edits.
+Pass the actual batch received by `submit` to `kernel_replay_sources`.
+Collect the sources on the thread running `submit`. A backend can then pass
+the collected tokens to another thread that prepares or executes the jobs.
+This preserves each task's type, identity and normal release time. It also
+works when neither the callable nor its operands support weak references.
+
+```python
+sources = [
+    source if is_prediction_job(job) else None
+    for job, source in kernel_replay_sources(batch, executor=self.parallel)
+]
+# Inspect and edit the jobs. Keep sources aligned with the final order.
+prepared = prepare_kernel_replay(batch, executor=self.parallel, original_tasks=sources)
+```
+
+Here `is_prediction_job` is the backend's own identification of its work.
+Keeping just the tokens lets the backend release each original when it replaces the job.
+This example reads joblib's reusable collection. If an upstream callback
+supplies a one-shot job iterator, consume the `(job, source)` pairs once to
+build the final jobs and their aligned sources together.
+If a callback selects or edits the callable on a worker thread, carry the
+source captured during `submit` and the same pairwise executor to that worker.
+For each job the backend chooses to run, hand off the callable after the
+last callback and invoke the result once while the prediction is active.
+Here `finish_job` applies the backend's final edits to the original job.
+
+```python
+def run_job(job, source, executor):
+    fn, args, options = finish_job(job)
+    execute = prepare_kernel_replay_callable(fn, executor=executor, source=source)
+    return execute(*args, **options)
+```
+
+For a submission consisting entirely of prediction jobs, use all its sources.
+Joblib must still be submitting this batch when its sources are requested.
+A different or completed submission cannot issue those tokens. A backend
+on an inner executor with the explicit `replay_owner` link shown above can
+pass that outer owner when collecting batch sources. An overriding executor
+can also collect sources at its own input. Supply a saved triple when DWD could identify its
+original callable and operands without retaining them.
+
+If only the backend can inspect a configured task with opaque operands, it
+can save the original callable from that entry and pass the callable itself
+at the matching position in `original_tasks`. For example, save
+`originals = [fn for fn, args, options in batch.items]` before replacing
+those arguments. This explicitly assigns each live registered callable to
+the corresponding final job and leaves one-shot arguments for the worker to
+unpack. The callable must support weak references. Use `None` for independent
+jobs even when they intentionally reuse the same callable.
+Submit the returned batch once with the original completion callback. A callback
+that invokes the original writer directly gets Python's ordinary argument
+binding and exceptions.
+
+Use each prediction's own executor when predictions overlap. This lets two
+backends reuse argument containers without borrowing each other's fitted
+options. A custom executor shared by simultaneous calls needs a separate
+instance per call for the handoff. If a keyword name defines its own
+equality or hash, the adapter forwards the options unchanged to the writer.
+
+For an opaque record, a snapshot of its components identifies the task only
+if DWD also observed those components. Its source token works even when
+the custom executor alone can unpack the record.
+If your backend decorates the final callable, wrap the one from the prepared
+batch so execution reaches the adapted writer.
+
 ### Integer sparse coordinate inputs
 
-At supported sparse input boundaries, duplicate signed and unsigned integer
+Centered linear `KernMD` scores a sparse integer row from its original terms
+when ordinary conversion could lose precision, including when a single
+coordinate exceeds the exact integer range of float64. Duplicate terms are
+included in the same exact score. Sparse extended-precision floating queries
+also retain their original terms. See [classification and input support](classification.md).
+
+At the other supported sparse input boundaries, duplicate signed and unsigned integer
 entries at the same coordinate are summed exactly, then each sum is converted
 once to float64. For example, `[2**53 + 1, -2**53]` represents the coordinate `1`.
 Summation does not wrap in the source integer dtype. A large final coordinate
@@ -1841,6 +2139,49 @@ different row factors. Those factors depend on the held-out rows' self-kernel
 values, which a general query-by-training matrix does not supply. DWD fitting
 and prediction run independently of this transformer.
 
+When both inputs are pandas DataFrames, `fit` records the row and column
+labels separately. `transform` requires each sequence in its fitted order
+and raises before in-place scaling if either changes. The two axes may use
+different naming conventions, such as integer row IDs and string column IDs.
+If the training axes contain the same labels with the same multiplicities,
+they must also have the same order at fit. With independent conventions, the
+caller supplies the correspondence by position. Axis names are descriptive.
+For labels accepted by the active scikit-learn input validator, repeated
+labels can reveal a change of sequence, but exchanging two observations
+with identical labels leaves that axis indistinguishable. To check every
+position, use IDs that are distinct under the comparison rules below.
+
+String IDs retain their exact text. Numeric and temporal IDs are compared at
+their represented values. For a Decimal NaN, the scaler records its scalar
+type, sign, diagnostic digits and whether it is quiet or signaling. For
+example, `Decimal("NaN10")` and `Decimal("NaN20")` identify different
+observations. Binary floating-point NaNs are treated as missing values.
+Positive and negative infinity are distinct IDs, including when pandas
+is configured to report infinite values as missing.
+
+At fit, one axis may label observations by civil date and the other by
+midnight on that date, in the same order. If the axes
+would correspond under this convention but distinct IDs would coincide,
+they must agree in their original order and representation. At transform, each
+axis retains its fitted distinction between civil dates, naive instants, and
+timezone-aware instants.
+
+The scaler compares the contents of container IDs in Python lists, tuples,
+sets and dictionaries, NumPy arrays and records, and pandas Index, Series
+and extension arrays. Array shape, record field names, interval endpoints
+and closure, and a Series' own index and name are part of its ID. The scaler
+rejects dictionary keys or set members that become indistinguishable within
+an ID, such as two separately created NaN keys in one dictionary. Other
+objects used as IDs must retain their value when copied and have stable,
+scalar boolean equality. For hashable IDs, equal values must have equal hashes.
+
+An array at either step uses positional order. The caller must keep the
+training observations aligned. Older serialized scalers without recorded
+axes also use positional order until refitted on a DataFrame. If an older
+scaler recorded Decimal NaNs, binary floating-point NaNs, or infinities as
+generic missing values, refit it on the original labeled matrix to check
+those IDs.
+
 - Keep `transform(K, copy=True)` (the default) when the original array must be
   preserved. Computation uses a copy, so an overflow refusal leaves the supplied
   array unchanged. This is also the appropriate mode for read-only inputs or
@@ -1859,6 +2200,4 @@ Input and factor-validation failures that occur before scaling do not authorize
 assuming that every later failure also leaves the input unchanged.
 
 A refused transform does not itself invalidate the scaler's fitted diagonal.
-The same fitted scaler can be used with valid original data afterward. This
-copy-mode clarification changes no scaling formula, numerical refusal, default,
-or executable transformation path.
+The same fitted scaler can be used with valid original data afterward.

@@ -1,3 +1,3 @@
 """Distance Weighted Discrimination for Python"""
 
-__version__ = '2.0.3.dev3'
+__version__ = '2.0.3.dev13'

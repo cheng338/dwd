@@ -3,9 +3,11 @@ from numbers import Real
 import numpy as np
 
 from sklearn.base import BaseEstimator
-from dwd._validation import _binary_class_error, _comparison_labels, _sorted_class_labels, check_real_X_y
-from sklearn.metrics.pairwise import euclidean_distances
-from sklearn.utils.validation import check_is_fitted
+from dwd._validation import (
+    _binary_class_error, _comparison_labels, _sorted_class_labels, _validate_feature_schema, check_real_X_y,
+)
+from dwd._auto_penalty import penalty_from_cross_distances
+from sklearn.utils.validation import check_array, check_is_fitted
 
 from dwd.utils import pm1
 from dwd.linear_model import LinearClassifierMixin
@@ -17,7 +19,7 @@ from scipy.sparse import issparse
 import cvxpy as cp
 
 def _prepare_auto_C_features(X):
-    """Coalesce in float64 but retain auto-C's float32 distance/range policy."""
+    """Coalesce in float64 and validate the represented float32 coordinates."""
     if issparse(X) and X.dtype == np.dtype(np.float32):
         if X.format == 'csr' and csr_is_canonical(X):
             return X
@@ -28,6 +30,14 @@ def _prepare_auto_C_features(X):
         with np.errstate(over='ignore', invalid='ignore', under='ignore'):
             return promoted.astype(np.float32)
     return promote_sparse_features(X)
+
+
+def _check_auto_C_input(X, y):
+    # A quick finite check may sum opposite finite extremes to NaN before
+    # checking each coordinate. Keep that intermediate local to validation.
+    with np.errstate(invalid='ignore'):
+        return check_real_X_y(_prepare_auto_C_features(X), y,
+                              accept_sparse='csr', dtype='numeric')
 
 
 class DWD(LinearClassifierMixin, BaseEstimator):
@@ -66,9 +76,12 @@ class DWD(LinearClassifierMixin, BaseEstimator):
         -------
         self : object
         """
-        X = (_prepare_auto_C_features(X) if self.C == 'auto' else
-             promote_sparse_features(X, force_float64=True))
-        X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
+        _validate_feature_schema(self, X, reset=True)
+        if self.C == 'auto':
+            X, y = _check_auto_C_input(X, y)
+        else:
+            X = promote_sparse_features(X, force_float64=True)
+            X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
         self.classes_ = _sorted_class_labels(y)
         classes = self.classes_
         class_count = classes.size
@@ -149,9 +162,7 @@ def solve_dwd_socp(X, y, C=1.0, *, solver_kws=None):
         raise ValueError("Penalty term must be positive; got (C={})".format(C))
 
     X = promote_sparse_features(X, force_float64=True)
-    X, y = check_real_X_y(X, y,
-                     accept_sparse='csr',
-                     dtype='numeric')
+    X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
     if _sorted_class_labels(y).size != 2:
         raise ValueError('DWD requires exactly two classes.')
 
@@ -210,7 +221,10 @@ def auto_dwd_C(X, y, const=100):
 
     C = const / d ** 2, where d is the exact median Euclidean distance over
     all pairs with one observation from each class. The distance matrix has
-    one entry per pair, including for sparse feature input.
+    one float64 entry per pair, including for sparse feature input. Distances
+    use coordinate differences in float64 after feature validation and sparse
+    duplicate coalescing. Even pair counts average the two middle distances.
+    Distance and penalty arithmetic are subject to floating-point rounding.
 
     Parameters
     ----------
@@ -224,8 +238,7 @@ def auto_dwd_C(X, y, const=100):
         Positive multiplier in the penalty rule. The suggested value is 100.
 
     """
-    X = _prepare_auto_C_features(X)
-    X, y = check_real_X_y(X, y, accept_sparse='csr', dtype='numeric')
+    X, y = _check_auto_C_input(X, y)
     X = canonical_sparse_features(X)
     y = _comparison_labels(y)
     labels = np.unique(y)
@@ -234,15 +247,14 @@ def auto_dwd_C(X, y, const=100):
     if not isinstance(const, Real) or not np.isfinite(const) or const <= 0:
         raise ValueError('const must be finite and strictly positive.')
 
-    D = euclidean_distances(X[y == labels[:1], :],
-                            X[y == labels[1:2], :])
-
-    # Only the freshly computed distances are partitioned in place.
-    d = np.median(D.ravel(), overwrite_input=True)
-    if not np.isfinite(d) or d <= 0:
-        raise ValueError('Automatic DWD C requires a positive median between-class distance.')
-
-    return const / d ** 2
+    if X.dtype.kind == 'f' and X.dtype.itemsize > 8:
+        # A finite extended-precision input can overflow the working dtype.
+        with np.errstate(over='ignore', invalid='ignore'):
+            X = check_array(X, accept_sparse='csr', dtype=np.float64)
+    else:
+        X = X.astype(np.float64, copy=False)
+    A, B = X[y == labels[:1], :], X[y == labels[1:2], :]
+    return penalty_from_cross_distances(A, B, const)
 
 
 def dwd_obj(X, y, C, beta, offset, eta):

@@ -1,7 +1,8 @@
-from dwd._validation import ExactLabelClassifierMixin, _feature_count_error
+from dwd._validation import _FeatureClassifierMixin, _feature_count_error, _validate_feature_schema
 from sklearn.utils import check_array
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.extmath import safe_sparse_dot
+from types import MethodType
 
 import numpy as np
 from scipy.sparse import issparse
@@ -10,7 +11,7 @@ from ._integer_sparse import prepare_integer_linear_query
 __all__ = ['LinearClassifierMixin']
 
 
-class LinearClassifierMixin(ExactLabelClassifierMixin):
+class LinearClassifierMixin(_FeatureClassifierMixin):
     """
     Shared binary prediction methods for the package's linear classifiers.
     The mixin follows scikit-learn's estimator conventions and requires
@@ -26,6 +27,7 @@ class LinearClassifierMixin(ExactLabelClassifierMixin):
 
     def decision_function(self, X):
         check_is_fitted(self, ['coef_', 'intercept_', 'classes_'])
+        _validate_feature_schema(self, X)
 
         if issparse(X) and X.dtype.kind in "iu":
             X = prepare_integer_linear_query(X)
@@ -41,8 +43,17 @@ class LinearClassifierMixin(ExactLabelClassifierMixin):
         return scores
 
     def predict(self, X):
-        scores = self.decision_function(X)
+        score = self.decision_function
+        if (type(score) is not MethodType or score.__self__ is not self
+                or score.__func__ is not _ORIGINAL_LINEAR_DECISION):
+            _validate_feature_schema(self, X)
+        scores = score(X)
 
         indices = (scores > 0).astype(int)
 
         return self.classes_[indices]
+
+    _schema_checked_predict = predict
+
+
+_ORIGINAL_LINEAR_DECISION = LinearClassifierMixin.decision_function

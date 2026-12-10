@@ -208,6 +208,77 @@ class ResumableKernelCVTests(unittest.TestCase):
                     self.assertTrue(np.isfinite(value))
                     self.assertGreaterEqual(value, 0.)
 
+    def test_nested_fold_workers_on_fresh_partial_and_complete_runs(self):
+        import threading
+        from joblib import Parallel, delayed
+
+        params = dict(cv=3, jobs=3, refit_best=False, params={},
+                      clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': 2}))
+        original = example._fit_and_score
+        main_thread = threading.get_ident()
+
+        def nested():
+            caller = threading.get_ident()
+            self.assertNotEqual(caller, main_thread)
+            calls = []
+            def observe(*args):
+                calls.append(threading.get_ident())
+                self.assertEqual(np.geterr()['under'], 'raise')
+                return original(*args)
+
+            def run(planned, resume):
+                calls.clear()
+                with warnings.catch_warnings(record=True) as seen:
+                    warnings.filterwarnings('always', message='Loky-backed parallel loops cannot be nested below threads')
+                    result = self.run_example(resume=resume, **params)
+                nested_warnings = [w for w in seen if 'cannot be nested below threads' in str(w.message)]
+                self.assertEqual(len(nested_warnings), int(planned > 1))
+                self.assertEqual(calls, [caller] * planned)
+                summary = result['work_summary']
+                plan = summary['cv_resource_plan']
+                used = len(set(calls))
+                self.assertEqual((plan['requested_workers'], plan['planned_workers']), (3, planned))
+                self.assertEqual((plan['workers'], summary['fold_workers'], plan['nominal_compute_threads']),
+                                 (used, used, used))
+                self.assertEqual((summary['executed_evaluations'], summary['replayed_evaluations']),
+                                 (planned, 3 - planned))
+                saved_summary = json.loads((self.root / 'run/work-summary.json').read_bytes())
+                self.assertEqual(saved_summary, summary)
+                return result['agg_results']['mean_test_score']
+
+            with np.errstate(under='raise'), patch.object(example, '_fit_and_score', observe):
+                expected = run(3, False)
+                receipts = {p: p.read_bytes() for p in self.receipts()}
+                self.assertEqual(len(receipts), 3)
+                self.assertEqual(run(0, True), expected)
+                self.assertEqual({p: p.read_bytes() for p in self.receipts()}, receipts)
+                retained, *missing = receipts
+                for path in missing:
+                    path.unlink()
+                self.assertEqual(run(2, True), expected)
+                self.assertEqual(retained.read_bytes(), receipts[retained])
+
+        Parallel(n_jobs=2, backend='threading')([delayed(nested)()])
+
+    def test_sharedmem_fold_workers_count_distinct_threads(self):
+        import threading
+
+        barrier = threading.Barrier(2)
+        calls = []
+        original = example._fit_and_score
+        def observe(*args):
+            calls.append(threading.get_ident())
+            barrier.wait(timeout=30)
+            return original(*args)
+
+        with parallel_config(require='sharedmem'), patch.object(example, '_fit_and_score', observe):
+            result = self.run_example(jobs=2, params={}, refit_best=False)
+        summary = result['work_summary']
+        plan = summary['cv_resource_plan']
+        self.assertEqual(len(set(calls)), 2)
+        self.assertEqual((plan['planned_workers'], plan['workers'], summary['fold_workers'],
+                          plan['nominal_compute_threads']), (2, 2, 2, 2))
+
     def test_serial_matches_original_cv_for_both_backends(self):
         for backend in ('spectral', 'cholesky'):
             with self.subTest(backend=backend):
@@ -1099,6 +1170,303 @@ class ResumableKernelCVTests(unittest.TestCase):
             with self.assertRaisesRegex(CheckpointError, 'kernel_workers'):
                 self.run_example(resume=True, **options)
         self.assertEqual(before, [p.read_bytes() for p in self.receipts()])
+
+    def test_relative_kernel_width_uses_the_process_budget_and_backend_fallback(self):
+        from joblib import _parallel_backends
+
+        for backend in ('threading', 'loky', 'multiprocessing'):
+            with self.subTest(backend=backend), parallel_config(backend=backend), \
+                    patch.object(example, 'available_worker_cpus', return_value=4), \
+                    patch.object(_parallel_backends, 'cpu_count', side_effect=AssertionError):
+                for request, expected in ((-1, 4), (np.int8(-2), 3), (-20, 1), (7, 7)):
+                    self.assertEqual(example._fold_kernel_workers(request), expected)
+        with parallel_config(backend='sequential'), \
+                patch.object(example, 'available_worker_cpus', side_effect=AssertionError):
+            self.assertEqual(example._fold_kernel_workers(-1), 1)
+
+    def test_relative_kernel_width_preserves_replaced_count_hooks(self):
+        from joblib.parallel import ThreadingBackend
+
+        class InstanceWidth:
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    raise AttributeError('This job count is defined on backend instances')
+                return lambda n_jobs: 1
+
+        with parallel_config(backend='threading'), patch.object(ThreadingBackend, 'effective_n_jobs', InstanceWidth()):
+            self.assertEqual(example._fold_kernel_workers(-1), 1)
+
+        class CustomBackend(ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                observed.append(n_jobs)
+                return 3
+
+        observed = []
+        request = np.int8(-2)
+        with parallel_config(backend=CustomBackend()), \
+                patch.object(example, 'available_worker_cpus', side_effect=AssertionError):
+            self.assertEqual(example._fold_kernel_workers(request), 3)
+            self.assertEqual(example._fold_kernel_workers(-1), 3)
+        self.assertIs(observed[0], request)
+        self.assertEqual(observed, [request, -1])
+        with patch.object(example, 'effective_n_jobs', return_value=2) as resolver:
+            self.assertEqual(example._fold_kernel_workers(-3), 2)
+            resolver.assert_called_once_with(-3)
+
+    def test_relative_kernel_checkpoint_preserves_a_preimport_backend_hook(self):
+        import subprocess
+
+        script = r'''
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path[:] = json.loads(sys.argv[2])
+import numpy as np
+from joblib import parallel_config
+from joblib.parallel import ThreadingBackend
+
+original = ThreadingBackend.effective_n_jobs
+calls = []
+def resolve(self, n_jobs):
+    if n_jobs < 0:
+        calls.append((type(n_jobs), n_jobs))
+        return 2 if n_jobs == -1 else 1
+    return original(self, n_jobs)
+
+with patch.object(ThreadingBackend, 'effective_n_jobs', resolve):
+    import resumable_kernel_cv as cv
+    from dwd.gen_kern_dwd import KernGDWD
+    model = KernGDWD(kernel='laplacian', random_state=11, stopping='fixed', max_iter=3)
+    counts = [-1, np.int8(-2)]
+    grid = {'kernel_kws': [{'gamma': .1, 'n_jobs': n} for n in counts]}
+    folder = Path(sys.argv[1])
+    with parallel_config(backend='threading'), patch.object(cv, 'available_worker_cpus', side_effect=AssertionError):
+        expected = [cv.effective_n_jobs(cv._kernel_job_request(n)) for n in counts]
+        expected_calls = calls.copy()
+        calls.clear()
+        cv.run_resumable_cv(model, np.arange(24.).reshape(12, 2), np.tile([0, 1], 6),
+                            grid, folder, cv=2, jobs=1, refit_best=False)
+    identity = json.loads((folder / 'identity.json').read_bytes())
+    assert identity['payload']['identity']['kernel_workers'] == expected == [2, 1]
+    assert calls == expected_calls, (calls, expected_calls)
+'''
+        subprocess.run([sys.executable, '-IB', '-c', script, str(self.root / 'preimport'),
+                        json.dumps(sys.path)], check=True, timeout=300)
+
+    def test_relative_kernel_checkpoint_replay_and_full_data_refit(self):
+        from dwd import runtime
+        from joblib import _parallel_backends, effective_n_jobs
+        from sklearn.metrics import pairwise
+
+        original_pairwise = pairwise._parallel_pairwise
+        allocations = []
+
+        def observe(X, Y, func, n_jobs, **options):
+            allocations.append((len(X), n_jobs, effective_n_jobs(n_jobs)))
+            return original_pairwise(X, Y, func, n_jobs, **options)
+
+        grid = [{'gamma': .1, 'n_jobs': -1}, {'gamma': .1, 'n_jobs': None}, {'gamma': .1}]
+        options = dict(clf=self.model(kernel='laplacian'), params={'kernel_kws': grid})
+        with parallel_config(backend='threading', n_jobs=-2), \
+                patch.object(pairwise, '_parallel_pairwise', observe):
+            with patch.object(runtime, '_affinity_cpu_count', return_value=8), \
+                    patch.object(runtime, '_joblib_cpu_count', side_effect=PermissionError), \
+                    patch.object(_parallel_backends, 'cpu_count', side_effect=PermissionError):
+                first = self.run_example(jobs=1, **options)
+            identity = json.loads((self.root / 'run' / 'identity.json').read_bytes())
+            self.assertEqual(identity['payload']['identity']['kernel_workers'], [1, None, None])
+            self.assertTrue(all(count == 1 for _, _, count in allocations))
+            self.assertIn((len(self.X), -1, 1), allocations)
+            self.assertIn((len(self.folds[0][0]), 1, 1), allocations)
+            self.assertIn((len(self.folds[0][0]), None, 1), allocations)
+            self.assertEqual(first['best_clf'].kernel_kws_, grid[0])
+            saved = [p.read_bytes() for p in self.receipts()]
+            self.assertEqual(len(saved), 6)
+
+            # Joblib alone would see eight CPUs when its provider misses affinity.
+            allocations.clear()
+            with patch.object(runtime, '_affinity_cpu_count', return_value=1), \
+                    patch.object(runtime, '_joblib_cpu_count', return_value=8), \
+                    patch.object(_parallel_backends, 'cpu_count', return_value=8):
+                replay = self.run_example(resume=True, jobs=-1, **options)
+            self.assertEqual(replay['work_summary']['replayed_evaluations'], 6)
+            self.assertEqual(replay['best_score'], first['best_score'])
+            self.assertIn((len(self.X), -1, 1), allocations)
+            self.assertTrue(all(rows == len(self.X) and count == 1 for rows, _, count in allocations))
+
+            with patch.object(example, 'available_worker_cpus', return_value=2), \
+                    self.assertRaisesRegex(CheckpointError, 'kernel_workers'):
+                self.run_example(resume=True, **options)
+            self.assertEqual(saved, [p.read_bytes() for p in self.receipts()])
+
+    def test_relative_kernel_rejects_remapped_positive_width_before_fit_or_replay(self):
+        from joblib.parallel import ThreadingBackend
+
+        original = ThreadingBackend.effective_n_jobs
+        remap_positive = False
+
+        def resolve(backend, n_jobs):
+            if n_jobs == -1:
+                return 2
+            if remap_positive and n_jobs == 2:
+                return 1
+            return original(backend, n_jobs)
+
+        options = dict(clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': -1}),
+                       params={}, refit_best=False)
+        with parallel_config(backend='threading'), patch.object(ThreadingBackend, 'effective_n_jobs', resolve):
+            first = self.run_example(**options)
+            saved = {p: p.read_bytes() for p in self.receipts()}
+            self.assertEqual(len(saved), 2)
+            identity = json.loads((self.root / 'run' / 'identity.json').read_bytes())
+            self.assertEqual(identity['payload']['identity']['kernel_workers'], [2])
+
+            remap_positive = True
+            with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                self.run_example('fresh', **options)
+            self.assertEqual(self.receipts('fresh'), [])
+            with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                self.run_example(resume=True, **options)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts()}, saved)
+
+            removed, retained = self.receipts()
+            removed.rename(self.root / 'omitted-fold.json')
+            with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                self.run_example(resume=True, **options)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts()}, {retained: saved[retained]})
+            remap_positive = False
+            resumed = self.run_example(resume=True, **options)
+            self.assertEqual(resumed['best_score'], first['best_score'])
+            self.assertEqual(resumed['work_summary']['replayed_evaluations'], 1)
+            self.assertEqual(retained.read_bytes(), saved[retained])
+
+    def test_parallel_kernel_rejects_thread_configure_that_overrides_resolved_width(self):
+        from joblib.parallel import ThreadingBackend
+
+        configure = ThreadingBackend.configure
+
+        def configure_one(backend, n_jobs=1, parallel=None, **kwargs):
+            return configure(backend, n_jobs=1 if n_jobs == 2 else n_jobs, parallel=parallel, **kwargs)
+
+        self._check_parallel_kernel_rejects_dispatch_hook('configure', configure_one)
+
+    def test_parallel_kernel_rejects_start_call_that_narrows_the_pool(self):
+        from joblib.parallel import ThreadingBackend
+
+        start_call = ThreadingBackend.start_call
+
+        def start_one(backend):
+            # Joblib starts the call after configuration, before it creates the pool.
+            backend._n_jobs = 1
+            return start_call(backend)
+
+        self._check_parallel_kernel_rejects_dispatch_hook('start_call', start_one)
+
+    def test_parallel_kernel_checks_width_on_new_named_dispatcher(self):
+        from joblib.parallel import ThreadingBackend, get_active_backend
+
+        original = ThreadingBackend.effective_n_jobs
+        other_dispatchers = []
+
+        def limit_new_pool(backend, n_jobs):
+            if n_jobs == 2 and backend is not get_active_backend()[0]:
+                other_dispatchers.append(backend)
+                return 1
+            return original(backend, n_jobs)
+
+        self._check_parallel_kernel_rejects_dispatch_hook('effective_n_jobs', limit_new_pool)
+        self.assertTrue(other_dispatchers)
+
+    def test_replaced_sklearn_dispatcher_rejects_parallel_receipts(self):
+        from sklearn.metrics import pairwise
+
+        class ReplacedParallel(pairwise.Parallel):
+            def __call__(self, *args, **kwargs):
+                raise AssertionError('A changed executor cannot produce a verified fold')
+
+        self._check_parallel_kernel_rejects_dispatch_hook('Parallel', ReplacedParallel, owner=pairwise)
+
+    def _check_parallel_kernel_rejects_dispatch_hook(self, hook, replacement, *, owner=None):
+        from joblib import effective_n_jobs
+        from joblib.parallel import ThreadingBackend
+
+        options = dict(clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': 2}),
+                       params={}, refit_best=False)
+        with parallel_config(backend='threading'):
+            first = self.run_example(**options)
+            saved = {p: p.read_bytes() for p in self.receipts()}
+            self.assertEqual(len(saved), 2)
+            with patch.object(ThreadingBackend if owner is None else owner, hook, replacement):
+                self.assertEqual(effective_n_jobs(2), 2)
+                with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                    self.run_example('fresh', **options)
+                self.assertEqual(self.receipts('fresh'), [])
+                with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                    self.run_example(resume=True, **options)
+                self.assertEqual({p: p.read_bytes() for p in self.receipts()}, saved)
+                serial = self.run_example('serial', params={}, refit_best=False,
+                    clf=self.model(kernel='laplacian', kernel_kws={'gamma': .1, 'n_jobs': 1}))
+                self.assertEqual(serial['best_score'], first['best_score'])
+            restored = self.run_example(resume=True, **options)
+            self.assertEqual(restored['work_summary']['replayed_evaluations'], 2)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts()}, saved)
+
+    def test_implicit_kernel_rejects_changed_fold_width_before_strict_underflow(self):
+        from joblib.parallel import ThreadingBackend
+
+        original = ThreadingBackend.effective_n_jobs
+
+        def widen_implicit(backend, n_jobs):
+            return 2 if n_jobs == 1 else original(backend, n_jobs)
+
+        # The first fold fits and scores within the nearby cluster.
+        # The second fold compares validation points more than 999 units away.
+        options = dict(X=np.array([0., .1, .2, .3, .4, .5, 1000., 1100.])[:, None],
+                       y=np.tile([0, 1], 4), params={}, refit_best=False,
+                       clf=self.model(kernel='laplacian', kernel_kws={'gamma': 1., 'n_jobs': None}),
+                       cv=[(np.arange(4), [4, 5]), (np.arange(6), [6, 7])])
+        with parallel_config(backend='threading'), np.errstate(under='raise'):
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example(**options)
+            retained, = self.receipts()
+            before = retained.read_bytes()
+            with patch.object(ThreadingBackend, 'effective_n_jobs', widen_implicit):
+                with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                    self.run_example('fresh', **options)
+                self.assertEqual(self.receipts('fresh'), [])
+                with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                    self.run_example(resume=True, **options)
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example(resume=True, **options)
+            self.assertEqual(self.receipts(), [retained])
+            self.assertEqual(retained.read_bytes(), before)
+
+    def test_final_refit_rejects_changed_sequential_kernel_width_after_completed_cv(self):
+        from joblib.parallel import SequentialBackend
+
+        original = SequentialBackend.effective_n_jobs
+
+        def widen_explicit(backend, n_jobs):
+            return 2 if n_jobs == 2 else original(backend, n_jobs)
+
+        # Only the final kernel spans the two clusters and underflows.
+        options = dict(X=np.array([0., .1, .2, .3, 1000., 1000.1, 1000.2, 1000.3])[:, None],
+                       y=np.tile([0, 1], 4), cv=[([0, 1], [2, 3]), ([4, 5], [6, 7])],
+                       clf=self.model(kernel='laplacian', kernel_kws={'gamma': 1., 'n_jobs': 2}), params={})
+        with np.errstate(under='raise'):
+            first = self.run_example(refit_best=False, **options)
+            saved = {p: p.read_bytes() for p in self.receipts()}
+            self.assertEqual(len(saved), 2)
+            with patch.object(SequentialBackend, 'effective_n_jobs', widen_explicit):
+                replay = self.run_example(resume=True, refit_best=False, **options)
+                self.assertEqual(replay['best_score'], first['best_score'])
+                self.assertEqual(replay['work_summary']['replayed_evaluations'], 2)
+                with self.assertRaisesRegex(CheckpointError, 'kernel allocation'):
+                    self.run_example(resume=True, refit_best=True, **options)
+                self.assertEqual({p: p.read_bytes() for p in self.receipts()}, saved)
+            with self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                self.run_example(resume=True, refit_best=True, **options)
+            self.assertEqual({p: p.read_bytes() for p in self.receipts()}, saved)
 
     def test_fold_kernel_worker_count_uses_python_integer_arithmetic(self):
         X = np.arange(300.)[:, None] / 300

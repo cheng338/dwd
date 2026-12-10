@@ -159,7 +159,7 @@ def main():
     metadata = {
         "schema": 1, "purpose": "Genuine pre-retirement fitted prediction states; not new correctness claims",
         "case_names": [case[0] for case in cases], "cases": records,
-        "fixture_sha256": digest(output), "source_root": str(source),
+        "fixture_sha256": digest(output),
         "source_sha256": before, "required_source_pins": PINS,
         "capture_script_sha256": digest(Path(__file__).resolve()),
         "environment": {"python": sys.version, "platform": platform.platform(),

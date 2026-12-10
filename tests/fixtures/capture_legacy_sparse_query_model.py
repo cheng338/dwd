@@ -73,7 +73,7 @@ def main():
         "n_iter": int(model.n_iter_), "parameters": model.get_params(deep=False),
         "fixture_sha256": shared.digest(output),
         "pickle_sha256": hashlib.sha256(model_bytes).hexdigest(),
-        "source_root": str(source), "source_sha256": before,
+        "source_sha256": before,
         "required_source_pins": shared.PINS,
         "capture_script_sha256": shared.digest(Path(__file__).resolve()),
         "validation_definitions_sha256": shared.digest(definitions),

@@ -1,18 +1,18 @@
-# DWD 2.0.3.dev3 (development)
+# DWD 2.0.3.dev13 (development)
 
 This checkout provides the DWD public interfaces used by Ensemble DWD
-0.4.2.dev3. Its companion requires `dwd>=2.0.3.dev3,<2.1`. See the
-[installation instructions](README.md#installation) to build from source.
+0.4.2.dev13. Its companion requires `dwd>=2.0.3.dev13`. See the
+[installation instructions](README.md#install-from-this-checkout) to build from source.
 
 ## DWD 2.0.2
 
 DWD 2.0.2 preserves integer-coordinate sparse features, class labels and
 row selections in cases where dtype conversion or process serialization
-could change their values. The [shared-fold search guide](docs/shared_fold_search.md#process-parallel-fallback)
+could change their values. The [shared-fold search guide](https://github.com/cheng338/dwd/blob/v2.0.2/docs/shared_fold_search.md#process-parallel-fallback)
 describes how file-backed inputs and custom fold containers reach workers.
 
 For ensemble fits, install Ensemble DWD 0.4.1 with DWD 2.0.2.
-The [project metadata](pyproject.toml) lists the revised dependency minimums.
+The [project metadata](https://github.com/cheng338/dwd/blob/v2.0.2/pyproject.toml) lists the revised dependency minimums.
 See the [changelog](CHANGES.md#202) for the input and solver details.
 
 ## DWD 2.0.1

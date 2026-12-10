@@ -124,6 +124,30 @@ When scaling is enabled and the model is refitted, apply the returned `scaler` t
 rows before calling the returned model's prediction methods. With scaling
 disabled, `scaler` is `None`. No fitted model is serialized in the checkpoint.
 
+For a pandas training frame with text column labels, supply the same labels in
+the same order when predicting. Python and NumPy strings with the same text
+are interchangeable. The labels must be distinct, and mixing text with
+nontext labels raises an error. Arrays and frames with entirely nontext column
+labels use positional features.
+
+With `scale=False`, pass the query frame directly to `best_clf.predict`.
+With `scale=True`, the returned scaler checks the raw columns before scaling.
+Use both returned objects together:
+
+```python
+scaled_query = result['scaler'].transform(query_frame)
+predictions = result['best_clf'].predict(scaled_query)
+```
+
+The refitted classifier consumes the scaler's output, which is an array by
+default and a named frame with scikit-learn's pandas output configuration.
+Passing an unnamed array to a named model or scaler uses scikit-learn's usual
+positional warning and bypasses the name check. CV folds always use the owned
+numeric training values.
+A newly fitted scaler on named data can be loaded with the matching DWD
+installation. Older saved scalers that refer to a copied example module
+require that module at its training-time import path.
+
 ## Recovery and compatibility
 
 Receipt schema 2 records accuracy counts and an explicit aggregation policy.
@@ -137,6 +161,11 @@ and numerical runtime. A changed search requires a new run directory. Existing
 checkpoints are not silently treated as a new run. You may change `jobs` and
 `refit_best` when resuming with the same source and runtime. The selected
 model is fitted afresh with one estimator worker and one native thread.
+For named training data, identity includes a hash of the ordered text labels,
+the pandas version and the source hash of DWD's DataFrame preprocessing helpers.
+Changing a name or its position, or switching between named and positional
+features, requires a new run directory even when all numeric values match or
+the run uses `refit_best=False`.
 Fold workers inherit the caller's scikit-learn configuration, including the
 output container selected for fold-local scaling. Changing that configuration
 or `cv_native_threads` requires a new run directory, including when all folds
@@ -219,7 +248,13 @@ when joblib's registered threading backend is the stock implementation.
 If it has been replaced, the folds compute their kernels inline.
 Checkpoint identity includes those effective widths. Under a nondefault NumPy
 error mode, the fold computes its kernel on the fold thread so the requested
-mode governs the arithmetic. These limits apply during CV. The returned
+mode governs the arithmetic. The example checks the effective kernel width
+before reusing scores and in each executing fold. A custom resolver must
+honor the recorded width. Multiple kernel workers also require the standard
+scikit-learn executor and joblib threading backend. If either the worker count
+or the dispatcher cannot be verified, the search raises a checkpoint error.
+The full-data refit also checks that its selected kernel runs with one worker. A failed
+refit leaves completed fold scores available for replay. The returned
 estimator keeps the original kernel options.
 For example, `--jobs 4 --cv-native-threads 4` allows four simultaneous folds
 with four native threads each. Five folds cannot occupy more than five fold
@@ -228,12 +263,20 @@ Choose the product of workers and native threads to fit the CPU budget;
 additional threads do not guarantee a faster solver.
 If you explicitly enable multiple kernel jobs, budget for their effective
 width inside every active fold as well. For example, four fold workers with
-two kernel jobs each can run eight kernel tasks concurrently. A negative
-kernel job count can use the caller's available CPUs in each fold. The
-reported nominal allocation counts fold workers and native threads.
+two kernel jobs each can run eight kernel tasks concurrently. With a standard
+joblib backend, a negative kernel job count uses the caller's process CPU
+budget in each fold. For example, a budget of four gives four kernel jobs
+for `-1` and three for `-2`, with a minimum of one. An unreadable CPU limit or
+a backend that requires serial execution selects one. A custom backend
+resolves its own explicit requests. The reported nominal allocation counts
+fold workers and native threads.
 These are numerical-library limits and nominal allocations, not a limit on all
-operating-system threads. In the Python interface, `jobs=-1` divides the detected
-logical CPU count by `cv_native_threads`, rounding down but allowing at least one
+operating-system threads. In the Python interface, `jobs=-1` uses the smaller
+of joblib's available CPU count and DWD's process-affinity count. This accounts
+for restrictions that joblib detects, including CPU quotas and
+`LOKY_MAX_CPU_COUNT`, and checks process affinity on Linux and Windows.
+An OS error reading the CPU budget selects one fold worker when work remains.
+The planner divides that count by `cv_native_threads`, rounding down but allowing at least one
 worker, then caps it by unfinished folds and any supplied memory allowance.
 An explicit positive `jobs` value remains the caller's concurrency choice.
 Choose a native-thread count that itself fits the available CPU budget.
@@ -257,8 +300,13 @@ The Python names are `cv_native_threads`, `cv_memory_budget_mib` and
 the CV native-thread count may not. Completed receipt timings retain their
 original concurrency and should not be pooled as controlled timing benchmarks
 after a scheduling change. `work_summary.cv_resource_plan` records the current
-request, unfinished folds, effective workers, native-thread count and supplied
-memory allowances. It reports zero active workers on complete CV replay.
+request, unfinished folds, native-thread count and supplied memory allowances.
+`planned_workers` is the width after the fold and memory caps. `workers` counts
+distinct process-and-thread pairs that ran unfinished folds during this invocation.
+Both counts are zero on complete CV replay. If joblib runs a nested search on the
+calling thread, the plan can allow several workers while `workers` is one.
+`nominal_compute_threads` multiplies that observed count by the native-thread
+limit per worker. Those workers can participate at different times.
 The example restores the caller's thread limits after success or failure.
 
 Full-data scaling and the timed final fit run with one estimator worker and
@@ -420,8 +468,8 @@ The `work_summary` describes only the current invocation:
   evaluations, plus final fitting, final scaling and elapsed wall time.
 - `historical_seconds` contains the saved preparation, fitting, scoring and
   scaling durations of replayed evaluations.
-- `fold_workers` is the number of workers used, which is zero on complete CV
-  replay. `final_refit` records whether a fresh final model was fitted and
+- `fold_workers` equals `cv_resource_plan.workers`, the number of distinct
+  workers that ran folds in this invocation. `final_refit` records whether a fresh final model was fitted and
   includes its termination diagnostics, `estimator_workers` (one when fitted,
   zero when skipped), `native_threads_requested` and the observed `runtime`
   fingerprint. The runtime is `None` when final fitting is skipped.
@@ -438,7 +486,7 @@ from its receipts, including any matrix rebuilding after an interruption.
 `jobs=1` and `cv_native_threads=1` are the defaults. Larger positive `jobs`
 values permit separate fold worker processes, bounded by unfinished folds and
 any supplied memory allowance. In the Python interface, `jobs=-1` divides the
-logical CPU count by the requested native threads per worker, with at least
+available process CPU budget by the requested native threads per worker, with at least
 one worker before applying those bounds; the CLI accepts positive `--jobs`
 values. See [allocating CV resources](#allocating-cv-workers-and-native-threads)
 for the native-thread option, allowance calculation and limits of this plan.

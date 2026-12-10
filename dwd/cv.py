@@ -1,18 +1,25 @@
-from sklearn.base import clone, is_classifier
+from sklearn.base import BaseEstimator, clone, is_classifier
 from sklearn import metrics
 from sklearn.metrics import check_scoring, get_scorer, get_scorer_names
 from sklearn.utils import get_tags
-from dwd._validation import check_real_X_y, _plain_unicode_scalar
+from dwd._validation import (
+    check_real_X_y, exact_label_matches, _base_numeric_scalar, _is_integral_label,
+    _PLAIN_REAL_TYPES, _plain_unicode_scalar, _validate_feature_schema,
+    _wide_integral_float_bounds,
+)
+from dwd.labels import classification_accuracy_targets
 from sklearn.model_selection import (
     check_cv, ParameterGrid, RepeatedStratifiedKFold, StratifiedGroupKFold,
     StratifiedKFold, StratifiedShuffleSplit,
 )
 from time import time
 from copy import copy, deepcopy
-from inspect import getattr_static
+from inspect import getattr_static, isgeneratorfunction
 from fractions import Fraction
-from functools import cache, partial
+from functools import cache, partial, wraps
 from numbers import Integral
+from types import FunctionType, MethodType, SimpleNamespace
+import sys
 import numpy as np
 
 
@@ -136,7 +143,13 @@ def _validate_dwd_candidate_parameters(clf, settings):
                     raise ValueError(f'Invalid parameter {name!r} for {type(clf).__name__}.')
 
 
-def _stock_stratified_splitter(cv):
+def _stock_split_method(owner, name, method):
+    return (type(method) is FunctionType
+            and method.__globals__ is vars(sys.modules[owner.__module__])
+            and method.__code__.co_qualname == f'{owner.__qualname__}.{name}')
+
+
+def _stock_stratified_splitter(cv, *, verify_hooks=False):
     # Inherited sklearn splitting can use boxed strings. A caller's split or
     # row-generation hook must receive the caller's original label dtype.
     for cls in (StratifiedKFold, RepeatedStratifiedKFold,
@@ -146,9 +159,68 @@ def _stock_stratified_splitter(cv):
                 return False
             hooks = ('split', '_make_test_folds', '_iter_test_masks',
                      '_iter_test_indices', '_iter_indices', '__getattribute__')
+            if verify_hooks:
+                # A patch on sklearn's class can already be present at import.
+                # Check inherited implementations too: split delegates to super.
+                owners = cls.__mro__
+                if cls is RepeatedStratifiedKFold:
+                    if (getattr_static(StratifiedKFold, '__getattribute__') is not object.__getattribute__
+                            or getattr_static(StratifiedKFold, '__new__') is not object.__new__
+                            or any(not _stock_split_method(parent, '__init__', vars(parent)['__init__'])
+                                   for parent in StratifiedKFold.__mro__
+                                   if parent is not object and '__init__' in vars(parent))):
+                        return False
+                    owners += StratifiedKFold.__mro__
+                for owner in owners:
+                    for name in hooks[:-1]:
+                        method = vars(owner).get(name)
+                        if method is not None and not _stock_split_method(owner, name, method):
+                            return False
+                if getattr_static(cv, '__getattribute__') is not object.__getattribute__:
+                    return False
             return all(getattr_static(cv, name, None) is getattr_static(cls, name, None)
                        for name in hooks)
     return False
+
+
+class _RepeatedSplitConfig:
+    """Run sklearn's repeat loop with its original factory and random state."""
+
+    def __init__(self, splitter):
+        self.splitter = splitter
+
+    def __getattr__(self, name):
+        return getattr(self.splitter, name)
+
+    def cv(self, *args, **kwargs):
+        inner = self.splitter.cv(*args, **kwargs)
+        return SimpleNamespace(split=partial(_split_wide_labels, inner))
+
+
+def _split_wide_labels(cv, X, y, *groups):
+    # Custom row-generation hooks need the actual labels. sklearn's public
+    # split can eagerly sum them before returning a lazy fold iterator.
+    split = cv.split
+    if type(split) is MethodType and split.__self__ is cv and type(y) is np.ndarray and y.dtype.kind == 'f':
+        mro = type(cv).__mro__
+        for owner in (StratifiedKFold, StratifiedShuffleSplit, RepeatedStratifiedKFold):
+            if owner not in mro or not _stock_split_method(owner, 'split', split.__func__):
+                continue
+            for parent in mro[mro.index(owner) + 1:]:
+                if 'split' not in vars(parent):
+                    continue
+                delegate = vars(parent)['split']
+                if parent not in owner.__mro__ or not _stock_split_method(parent, 'split', delegate):
+                    break
+                if isgeneratorfunction(delegate):
+                    if owner is RepeatedStratifiedKFold:
+                        # The already-validated targets can go directly to the
+                        # repeat loop. Protect each inner splitter's eager check.
+                        return delegate(_RepeatedSplitConfig(cv), X, y, *groups)
+                    # The generator and its callbacks run under the caller's policy.
+                    with np.errstate(invalid='ignore'):
+                        return split(X, y, *groups)
+    return split(X, y, *groups)
 
 
 def _escaped_label(value):
@@ -175,23 +247,27 @@ def _metric_string_array(values, escaped):
     return boxed
 
 
-class _StringScoreView:
+class _ScoreView:
     """Give sklearn compatible class metadata while calling the real fitted estimator."""
 
-    def __init__(self, estimator, escaped, convert_predictions):
+    def __init__(self, estimator, classes, convert_predictions=None):
         self.estimator = estimator
-        self.escaped = escaped
         self.convert_predictions = convert_predictions
-        self.classes_ = _metric_string_array(estimator.classes_, escaped)
+        self.classes_ = classes
+
+    @classmethod
+    def strings(cls, estimator, escaped, convert_predictions):
+        convert = partial(_metric_string_array, escaped=escaped)
+        return cls(estimator, convert(estimator.classes_), convert if convert_predictions else None)
 
     def __sklearn_tags__(self):
         return get_tags(self.estimator)
 
     def __getattr__(self, name):
         method = getattr(self.estimator, name)
-        if name == 'predict' and self.convert_predictions and method is not None:
+        if name == 'predict' and self.convert_predictions is not None and method is not None:
             def predict(X):
-                return _metric_string_array(method(X), self.escaped)
+                return self.convert_predictions(method(X))
             return predict
         return method
 
@@ -222,7 +298,7 @@ def _string_cv_scorer(original, strings, escaped, variable_width, *, named):
             return original, None
 
         def score_named(model, X, y):
-            return original(_StringScoreView(model, escaped, True), X, y)
+            return original(_ScoreView.strings(model, escaped, True), X, y)
 
         return score_named, strings
 
@@ -275,9 +351,68 @@ def _string_cv_scorer(original, strings, escaped, variable_width, *, named):
         scorer._get_pos_label = lambda: _escaped_label(get_pos_label())
 
     def score(model, X, y):
-        return scorer(_StringScoreView(model, escaped, builtin_metric), X, y, **call_options)
+        return scorer(_ScoreView.strings(model, escaped, builtin_metric), X, y, **call_options)
 
     return score, strings if builtin_metric else None
+
+
+def _wide_cv_labels(y):
+    if y.dtype.kind == 'f':
+        return _wide_integral_float_bounds(y) is not None
+    if y.dtype.kind == 'u' and y.dtype.itemsize >= np.dtype(int).itemsize:
+        return y.size and int(y.max()) > np.iinfo(int).max
+    # Object storage can hold exact floating IDs or arbitrary-precision integers.
+    if y.dtype.kind != 'O' or y.ndim != 1:
+        return False
+    bounds = np.iinfo(int)
+    wide = False
+    for value in y:
+        number = _base_numeric_scalar(value)
+        if id(type(number)) not in _PLAIN_REAL_TYPES or not _is_integral_label(number):
+            return False
+        wide = wide or not bounds.min <= int(number) <= bounds.max
+    return wide
+
+
+def _wide_label_scorer(original):
+    base, call_options = _keyword_partial(original)
+    if type(base) is not type(get_scorer('accuracy')):
+        return original
+    metric, _ = _keyword_partial(base._score_func)
+    scorer = base
+    if metric is metrics.accuracy_score:
+        @wraps(base._score_func)
+        def exact_accuracy(truth, predictions, **kwargs):
+            return base._score_func(*classification_accuracy_targets(truth, predictions), **kwargs)
+
+        scorer = copy(base)
+        scorer._score_func = exact_accuracy
+
+    def score(model, X, y):
+        if not is_classifier(model):
+            return original(model, X, y)
+        classes = model.classes_
+        if isinstance(classes, (list, tuple)):
+            classes = np.fromiter(classes, dtype=object, count=len(classes))
+        else:
+            classes = np.asarray(classes)
+        if not _wide_cv_labels(classes):
+            return scorer(model, X, y, **call_options)
+        # sklearn inspects classes_ even for predict. Give its response selector
+        # class indices and keep the actual model, predictions and metric options.
+        response_scorer = scorer
+        positive = base._get_pos_label()
+        if positive is not None and len(classes) <= 2:
+            matches = np.flatnonzero(exact_label_matches(classes, [positive]))
+            if not matches.size:
+                raise ValueError(f'pos_label={positive!r} is not a valid label for {classes}.')
+            index = int(matches[0])
+            response_scorer = copy(scorer)
+            response_scorer._get_pos_label = lambda: index
+        view = _ScoreView(model, np.arange(len(classes)))
+        return response_scorer(view, X, y, **call_options)
+
+    return score
 
 
 def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
@@ -287,6 +422,9 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
     Runtime depends on the grid and problem size.
     Sparse GenDWD/KernGDWD features are promoted to float64 before duplicate
     reduction. Splitting, training, scoring and refitting share that precision.
+    A full-training refit of a stock GenDWD or KernGDWD retains the input's
+    string column names, including training-column IDs for a precomputed
+    kernel. Custom estimators receive the validated positional matrix.
 
     The clf object should be a sklearn compatible classifier
     with an additional clf.cv_init(X) function which does some precomputation
@@ -339,7 +477,15 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
     from scipy.sparse import issparse
     from dwd.gen_dwd import GenDWD
     from dwd.gen_kern_dwd import KernGDWD
-    if isinstance(clf, (GenDWD, KernGDWD)) and issparse(X):
+    dwd_estimator = isinstance(clf, (GenDWD, KernGDWD))
+    feature_names = None
+    if type(clf) is GenDWD or type(clf) is KernGDWD:
+        # CV operates on positional arrays. Snapshot full-training names
+        # before conversion, leaving the caller's estimator and folds alone.
+        schema = BaseEstimator()
+        _validate_feature_schema(schema, X, reset=True)
+        feature_names = getattr(schema, 'feature_names_in_', None)
+    if dwd_estimator and issparse(X):
         from dwd._sparse_features import promote_sparse_features
         source = promote_sparse_features(X, force_float64=True)
         source, y = check_real_X_y(source, y, accept_sparse='csr', dtype='numeric')
@@ -352,6 +498,7 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
 
     # init cross-validation generator
     split_y = y
+    split_wide = False
     score_y = None
     variable_width = y.dtype.kind == 'T'
     unicode_types = {}
@@ -372,9 +519,22 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
         if is_classifier(clf):
             scorer, score_y = _string_cv_scorer(
                 scorer, strings, escaped, variable_width, named=isinstance(scoring, str))
+    elif _wide_cv_labels(y) and is_classifier(clf):
+        # Only sklearn's stratification needs class codes. Custom splitters,
+        # model fits, scorers and the final refit retain the original IDs.
+        codes = np.unique(y, return_inverse=True)[1]
+        cv = check_cv(cv, y=codes, classifier=True)
+        if _stock_stratified_splitter(cv, verify_hooks=True):
+            split_y = codes
+        else:
+            split_wide = True
+        scorer = _wide_label_scorer(scorer)
     else:
         cv = check_cv(cv, y=y, classifier=is_classifier(clf))
-    folds = list(cv.split(X, split_y))
+        if type(clf) not in (GenDWD, KernGDWD):
+            # A custom predictor may return labels in a different numeric domain.
+            scorer = _wide_label_scorer(scorer)
+    folds = list(_split_wide_labels(cv, X, y) if split_wide else cv.split(X, split_y))
     n_folds = len(folds)
 
     # get tuning path for each fold
@@ -447,6 +607,8 @@ def run_cv(clf, X, y, params, scoring='accuracy', cv=5, refit_best=True):
         best_clf = clone(clf)
         best_clf = best_clf.set_params(**best_params)
         best_clf = best_clf.fit(X, y)
+        if feature_names is not None:
+            best_clf.feature_names_in_ = feature_names
     else:
         best_clf = None
 
@@ -459,6 +621,8 @@ def get_path_scores(clf, X_train, y_train, X_test, y_test, scorer, params,
 
     all_param_settings = DoL2LoD(params)
     _validate_dwd_candidate_parameters(clf, all_param_settings)
+    if _fold_source is None:
+        scorer = _wide_label_scorer(scorer)
 
     # initalize classifier before cross validation
     score_train, score_test = (y_train, y_test) if _score_targets is None else _score_targets

@@ -6,6 +6,64 @@ development is guided by Chang Cheng. The original implementation by Iain
 Carmichael, upstream maintenance by David Allemang and Kitware, and the MIT
 license remain credited in the [README](README.md) and [license](LICENSE.txt).
 
+## 2.0.3.dev13 (development)
+
+- Preserve the observed class-label representation used to score held-out predictions.
+- Check for retained masks when reading pandas categorical labels for a checkpoint.
+
+## 2.0.3.dev12 (development)
+
+- Expose `dwd.model_selection.process_fold_calls` so callers can use DWD's
+  fold transport for process-parallel cross-validation.
+
+## 2.0.3.dev11 (development)
+
+- Check frozen classifier labels through a declared single-estimator wrapper
+  during process-parallel cross-validation.
+
+## 2.0.3.dev10 (development)
+
+- Preserve boxed NumPy string and byte class labels when fitted estimators
+  and their predictions are pickled or transferred between processes.
+- Preserve nested mapping and set observations in process-parallel
+  shared-fold search.
+
+## 2.0.3.dev9 (development)
+
+- Preserve classification targets and fold data during process-parallel
+  shared-fold search, including private edits to supported pandas inputs.
+
+## 2.0.3.dev8 (development)
+
+- Preserve the joblib backend selections that actually determine shared-fold
+  search and named linear kernel evaluation. Record the observed widths for
+  custom linear evaluators so prediction can replay the fitted calculation.
+- Expose `dwd.runtime.prediction_backend_allows_workers_v1` so package-managed
+  scoring threads can check their context without activating a registered factory.
+
+## 2.0.3.dev7 (development)
+
+- Resolve relative worker requests for stock named kernels using joblib's
+  execution context and the available CPU budget. Expose the effective count
+  through `dwd.runtime.named_kernel_worker_count_v1`.
+
+## 2.0.3.dev6 (development)
+
+- Limit prediction workers by process affinity and joblib's CPU budget.
+  An OS access error during CPU detection selects the calling thread.
+  The resumable CV example shares the same CPU query.
+
+## 2.0.3.dev5 (development)
+
+- Allow an outer prediction loop with one active child to delegate its two
+  prediction workers to that child when scoring eligible batches.
+
+## 2.0.3.dev4 (development)
+
+- Expose DataFrame column-name normalization and prediction-time name checks
+  in `dwd.preprocessing`. Dense classification fits retain their own copy of
+  the fitted feature names.
+
 ## 2.0.3.dev3 (development)
 
 - Add `prediction_jobs=2` for eligible batched dense Gaussian predictions in

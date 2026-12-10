@@ -33,6 +33,446 @@ class _KernelFixture(unittest.TestCase):
 
 
 class FittedKernelOwnershipTests(_KernelFixture):
+    def test_relative_named_kernel_uses_current_capacity_for_fit_and_prediction(self):
+        import sys
+        import threading
+        from inspect import unwrap
+        from joblib import parallel_config
+        from sklearn.metrics import pairwise
+        from dwd import _kernel_workers, runtime
+        from dwd._named_executor import _effective_jobs
+
+        expected = self.estimator(kernel='laplacian', kernel_kws={'n_jobs': 1}).fit(self.X, self.y)
+        scores = expected.decision_function(self.query)
+        laplacian = unwrap(pairwise.laplacian_kernel).__code__
+        for explicit in (None, -1, np.int8(-1)):
+            options = {} if explicit is None else {'n_jobs': explicit}
+            with self.subTest(explicit=explicit), parallel_config(backend='threading', n_jobs=-1), \
+                    patch.object(_kernel_workers, 'available_worker_cpus', return_value=1) as cpus:
+                self.assertEqual(runtime.named_kernel_worker_count_v1(explicit), 1)
+                self.assertEqual(_effective_jobs(vars(pairwise), explicit), 1)
+                callers = []
+                def observe(frame, event, arg):
+                    if event == 'call' and frame.f_code is laplacian:
+                        callers.append(threading.get_ident())
+                previous = sys.getprofile()
+                sys.setprofile(observe)
+                try:
+                    model = self.estimator(kernel='laplacian', kernel_kws=options).fit(self.X, self.y)
+                    assert_array_equal(model.decision_function(self.query), scores)
+                finally:
+                    sys.setprofile(previous)
+                self.assertGreaterEqual(len(callers), 2)
+                self.assertEqual(set(callers), {threading.get_ident()})
+                self.assertEqual(model.kernel_kws_, options)
+                cpus.return_value = 2
+                self.assertEqual(runtime.named_kernel_worker_count_v1(explicit), 2)
+                self.assertEqual(runtime.named_kernel_worker_count_v1(np.int8(-2)), 1)
+                self.assertEqual(_effective_jobs(vars(pairwise), explicit), 2)
+
+    def test_named_kernel_worker_count_keeps_custom_dispatch_and_explicit_widths(self):
+        from joblib import parallel_config
+        from joblib.parallel import BACKENDS, ThreadingBackend
+        from sklearn.metrics import pairwise
+        from dwd import _kernel_workers, kernel_utils, runtime
+
+        class CustomBackend(ThreadingBackend):
+            pass
+
+        with parallel_config(backend='threading'), \
+                patch.object(_kernel_workers, 'available_worker_cpus', side_effect=AssertionError):
+            self.assertEqual(runtime.named_kernel_worker_count_v1(7), 7)
+            self.assertIsNone(runtime.named_kernel_worker_count_v1(True))
+            self.assertIsNone(runtime.named_kernel_worker_count_v1(0))
+            with patch.object(pairwise, '_parallel_pairwise', wraps=pairwise._parallel_pairwise):
+                self.assertIsNone(runtime.named_kernel_worker_count_v1(-1))
+                self.assertEqual(kernel_utils._kernel_job_request(-1), -1)
+        with parallel_config(backend=CustomBackend(), n_jobs=-1):
+            self.assertIsNone(runtime.named_kernel_worker_count_v1())
+            self.assertIsNone(kernel_utils._kernel_job_request(None))
+        with parallel_config(backend='sequential'), \
+                patch.object(_kernel_workers, 'available_worker_cpus', side_effect=AssertionError), \
+                patch.dict(BACKENDS, threading=CustomBackend), \
+                patch.object(ThreadingBackend, 'start_call', side_effect=AssertionError):
+            self.assertEqual(runtime.named_kernel_worker_count_v1(-1), 1)
+            self.assertEqual(runtime.named_kernel_worker_count_v1(2), 1)
+
+    def test_named_kernel_preserves_dispatch_hook_installed_before_dwd_import(self):
+        import json
+        import subprocess
+        import sys
+
+        program = """
+import json, sys
+sys.path[:] = json.loads(sys.argv[1])
+import numpy as np
+from joblib import parallel_config
+from sklearn.metrics import pairwise
+from unittest.mock import patch
+
+original = pairwise._parallel_pairwise
+requests = []
+def hooked(X, Y, func, n_jobs, **kwargs):
+    requests.append(n_jobs)
+    return original(X, Y, func, 1, **kwargs)
+with patch.object(pairwise, '_parallel_pairwise', hooked):
+    from dwd.gen_kern_dwd import KernGDWD
+    from dwd.runtime import named_kernel_worker_count_v1
+    X = np.arange(24.).reshape(12, 2)
+    with parallel_config(backend='threading', n_jobs=-1):
+        for option in ({'n_jobs': -1}, {}):
+            requests.clear()
+            count = option.get('n_jobs')
+            assert named_kernel_worker_count_v1(count) is None
+            model = KernGDWD(kernel='laplacian', kernel_kws=option, stopping='fixed', max_iter=2)
+            model.fit(X, np.tile([-1,1], 6)).predict(X)
+            assert len(requests) >= 2 and all(item == count for item in requests), requests
+"""
+        subprocess.run([sys.executable, '-IB', '-c', program, json.dumps(sys.path)], check=True)
+
+    def test_relative_named_kernel_leaves_lazy_application_backend_to_sklearn(self):
+        from joblib import parallel, parallel_config, register_parallel_backend
+        from joblib.parallel import ThreadingBackend
+        from sklearn.metrics.pairwise import pairwise_kernels
+        from dwd import _kernel_workers, runtime
+
+        activations = []
+        class BudgetBackend(ThreadingBackend):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                activations.append(self)
+                self.width = len(activations)
+
+            def effective_n_jobs(self, n_jobs):
+                return self.width
+
+        requests = ({'n_jobs': -1}, {'n_jobs': np.int8(-1)}, {})
+        with parallel_config(backend='sequential'):
+            models = [self.estimator(kernel='laplacian', kernel_kws=options).fit(self.X, self.y)
+                      for options in requests]
+        distant = self.query + 1.e7
+        with (patch.dict(parallel.BACKENDS), patch.object(parallel, 'DEFAULT_BACKEND', parallel.DEFAULT_BACKEND),
+              parallel_config(n_jobs=-1), np.errstate(under='raise')):
+            register_parallel_backend('budget', BudgetBackend, make_default=True)
+            for options, model in zip(requests, models):
+                with self.subTest(request=options):
+                    activations.clear()
+                    self.assertIsNone(runtime.named_kernel_worker_count_v1(options.get('n_jobs')))
+                    self.assertFalse(activations)
+                    with self.assertRaisesRegex(FloatingPointError, 'underflow') as expected:
+                        pairwise_kernels(self.X, distant, metric='laplacian', **options)
+                    expected_activations = len(activations)
+                    self.assertEqual(expected_activations, 1)
+                    activations.clear()
+                    with self.assertRaises(FloatingPointError) as actual:
+                        model.decision_function(distant)
+                    self.assertEqual(str(actual.exception), str(expected.exception))
+                    self.assertEqual(len(activations), expected_activations)
+            with parallel_config(backend='threading'), \
+                    patch.object(_kernel_workers, 'available_worker_cpus', return_value=1):
+                self.assertEqual(runtime.named_kernel_worker_count_v1(-1), 1)
+            self.assertEqual(len(activations), 1)
+
+        for hint in ({'prefer': 'threads'}, {'require': 'sharedmem'}):
+            with self.subTest(hint=hint), parallel_config(**hint), \
+                    patch.dict(parallel.BACKENDS, threading=BudgetBackend):
+                self.assertIsNone(runtime.named_kernel_worker_count_v1(-1))
+            self.assertEqual(len(activations), 1)
+
+    def test_lazy_default_backend_keeps_linear_predictions_inline(self):
+        from joblib import parallel, parallel_config, register_parallel_backend
+        from joblib.parallel import SequentialBackend, ThreadingBackend
+        from sklearn.metrics.pairwise import pairwise_kernels
+        from dwd.kern_md import KernMD
+
+        activations = []
+        def factory(**kwargs):
+            kind = SequentialBackend if not activations else ThreadingBackend
+            activations.append(kind)
+            return kind(**kwargs)
+
+        requests = ({'n_jobs': -1}, {'n_jobs': np.int8(-1)}, {})
+        offset = np.array([[1.e8], [1.e8 + 1.]])
+        with parallel_config(backend='sequential'):
+            models = [self.estimator(kernel='linear', kernel_kws=options).fit(self.X, self.y)
+                      for options in requests]
+            reference = [model.decision_function(self.query) for model in models]
+            centered = KernMD().fit(offset, [0, 1])
+
+        with (patch.dict(parallel.BACKENDS), patch.object(parallel, 'DEFAULT_BACKEND', parallel.DEFAULT_BACKEND),
+              parallel_config(n_jobs=-1, max_nbytes='bad')):
+            register_parallel_backend('budget', factory, make_default=True)
+            for options, model, expected in zip(requests, models, reference):
+                with self.subTest(request=options):
+                    activations.clear()
+                    pairwise_kernels(self.X, self.query, metric='linear', **options)
+                    self.assertEqual(activations, [SequentialBackend])
+                    activations.clear()
+                    assert_array_equal(model.decision_function(self.query), expected)
+                    self.assertEqual(activations, [SequentialBackend])
+                    activations.clear()
+                    fresh = self.estimator(kernel='linear', kernel_kws=options).fit(self.X, self.y)
+                    self.assertEqual(activations, [SequentialBackend])
+                    self.assertEqual(fresh._linear_kernel_context_, (None, True))
+                    for fitted in (fresh, pickle.loads(pickle.dumps(fresh))):
+                        activations.clear()
+                        assert_array_equal(fitted.decision_function(self.query), expected)
+                        self.assertEqual(activations, [SequentialBackend])
+            activations.clear()
+            for one in (1, np.int8(1), np.uint32(1)):
+                with self.subTest(one=type(one)):
+                    single = self.estimator(kernel='linear', kernel_kws={'n_jobs': one}).fit(self.X, self.y)
+                    self.assertEqual(single._linear_kernel_context_, (1, True))
+                    with patch.dict(parallel.BACKENDS):
+                        register_parallel_backend('threading', lambda **kw: self.fail('Unexpected thread pool'))
+                        for fitted in (single, pickle.loads(pickle.dumps(single))):
+                            assert_array_equal(fitted.decision_function(self.query), reference[0])
+            self.assertFalse(activations)
+            activations.clear()
+            fresh = KernMD().fit(offset, [0, 1])
+            self.assertEqual(activations, [SequentialBackend])
+            for model in (centered, fresh):
+                activations.clear()
+                assert_array_equal(model.decision_function(offset), [-.5, .5])
+                self.assertEqual(activations, [SequentialBackend])
+
+    def test_unobserved_linear_width_replays_saved_filter_and_checks_evaluator(self):
+        from joblib import parallel, parallel_config, register_parallel_backend
+        from joblib.parallel import SequentialBackend
+        from sklearn.metrics import pairwise
+
+        options = {'filter_params': True, 'gamma': .25}
+        with patch.dict(parallel.BACKENDS), patch.object(parallel, 'DEFAULT_BACKEND', parallel.DEFAULT_BACKEND):
+            register_parallel_backend('lazy', lambda **kwargs: SequentialBackend(**kwargs), make_default=True)
+            model = self.estimator(kernel='linear', kernel_kws=options).fit(self.X, self.y)
+            self.assertEqual(model._linear_kernel_context_, (None, True, frozenset()))
+            expected = model.decision_function(self.query)
+        for fitted in (model, pickle.loads(pickle.dumps(model))):
+            with patch.dict(pairwise.KERNEL_PARAMS, linear={'gamma'}):
+                assert_array_equal(fitted.decision_function(self.query), expected)
+            with parallel_config(backend=SequentialBackend()), patch.dict(parallel.BACKENDS):
+                register_parallel_backend('threading', lambda **kwargs: self.fail('Inline replay opened a pool.'))
+                assert_array_equal(fitted.decision_function(self.query), expected)
+            with patch.dict(pairwise.kernel_metrics(), linear=weighted_kernel):
+                with self.assertRaisesRegex(ValueError, 'unobserved worker count'):
+                    fitted.decision_function(self.query)
+
+    def test_linear_uses_default_threading_factory_once_per_serial_kernel(self):
+        from joblib import parallel, register_parallel_backend
+        from joblib.parallel import SequentialBackend
+
+        activations = []
+        def factory(**kwargs):
+            if activations:
+                self.fail('Kernel width inspection consumed a second backend')
+            activations.append(True)
+            return SequentialBackend(**kwargs)
+
+        options = {'n_jobs': -1}
+        reference = self.estimator(kernel='linear', kernel_kws={'n_jobs': 1}).fit(self.X, self.y)
+        expected = reference.decision_function(self.query)
+        with patch.dict(parallel.BACKENDS), patch.object(parallel, 'DEFAULT_BACKEND', parallel.DEFAULT_BACKEND):
+            register_parallel_backend('threading', factory, make_default=True)
+            model = self.estimator(kernel='linear', kernel_kws=options).fit(self.X, self.y)
+            self.assertEqual(activations, [True])
+            for fitted in (model, pickle.loads(pickle.dumps(model))):
+                activations.clear()
+                assert_array_equal(fitted.decision_function(self.query), expected)
+                self.assertEqual(activations, [True])
+
+    def test_linear_fit_and_prediction_leave_active_count_to_the_kernel(self):
+        from joblib import parallel_config
+        from joblib.parallel import SequentialBackend, ThreadingBackend
+        from sklearn.metrics.pairwise import pairwise_kernels
+
+        model = self.estimator(kernel='linear', kernel_kws={}).fit(self.X, self.y)
+        expected = model.decision_function(self.query)
+        calls = []
+
+        def once(n_jobs):
+            calls.append(n_jobs)
+            if len(calls) > 1:
+                raise RuntimeError('second worker-count query')
+            return 1
+
+        for kind in (SequentialBackend, ThreadingBackend):
+            for location in ('instance', 'class'):
+                backend = kind()
+                owner, hook = (backend, once) if location == 'instance' else (kind, lambda self, n_jobs: once(n_jobs))
+                with (self.subTest(kind=kind, location=location), parallel_config(backend=backend, n_jobs=-1),
+                      patch.object(owner, 'effective_n_jobs', hook)):
+                    calls.clear()
+                    pairwise_kernels(self.X, self.query, metric='linear')
+                    self.assertEqual(calls, [-1])
+                    calls.clear()
+                    fresh = self.estimator(kernel='linear', kernel_kws={}).fit(self.X, self.y)
+                    self.assertEqual(calls, [-1])
+                    self.assertEqual(fresh._linear_kernel_context_, (None, True))
+                    for fitted in (model, fresh, pickle.loads(pickle.dumps(fresh))):
+                        calls.clear()
+                        assert_array_equal(fitted.decision_function(self.query), expected)
+                        self.assertEqual(calls, [-1])
+                        with self.assertRaisesRegex(RuntimeError, 'second worker-count query'):
+                            fitted.decision_function(self.query)
+                        self.assertEqual(calls, [-1, -1])
+
+    def test_linear_count_lookup_respects_the_selected_fallback_class(self):
+        from joblib import parallel_config
+        from joblib.parallel import ThreadingBackend
+        from sklearn.metrics.pairwise import pairwise_kernels
+
+        model = self.estimator(kernel='linear', kernel_kws={}).fit(self.X, self.y)
+        expected = model.decision_function(self.query)
+        reads = []
+
+        def lookup(backend, name):
+            if name == 'effective_n_jobs':
+                reads.append(name)
+                if len(reads) > 1:
+                    raise RuntimeError('second fallback count lookup')
+            return object.__getattribute__(backend, name)
+
+        with parallel_config(prefer='threads'), patch.object(ThreadingBackend, '__getattribute__', lookup):
+            pairwise_kernels(self.X, self.query, metric='linear')
+            self.assertEqual(reads, ['effective_n_jobs'])
+            reads.clear()
+            fresh = self.estimator(kernel='linear', kernel_kws={}).fit(self.X, self.y)
+            self.assertEqual(reads, ['effective_n_jobs'])
+            for fitted in (fresh, model):
+                reads.clear()
+                assert_array_equal(fitted.decision_function(self.query), expected)
+                self.assertEqual(reads, ['effective_n_jobs'])
+
+    def test_linear_count_method_installed_before_import_is_opaque(self):
+        import json
+        import subprocess
+        import sys
+
+        program = """
+import json, sys
+sys.path[:] = json.loads(sys.argv[1])
+import numpy as np
+from joblib import parallel_config
+from joblib.parallel import SequentialBackend
+from unittest.mock import patch
+calls = []
+def once(self, n_jobs):
+    calls.append(n_jobs)
+    assert len(calls) == 1, calls
+    return 1
+with patch.object(SequentialBackend, 'effective_n_jobs', once):
+    from dwd.gen_kern_dwd import KernGDWD
+    with parallel_config(backend='sequential', n_jobs=-2):
+        X = np.arange(24.).reshape(12, 2)
+        m = KernGDWD(kernel='linear', stopping='fixed', max_iter=2).fit(X, np.tile([-1, 1], 6))
+        assert calls == [-2] and m._linear_kernel_context_ == (None, True)
+        calls.clear()
+        m.predict(X)
+        assert calls == [-2]
+"""
+        subprocess.run([sys.executable, '-IB', '-c', program, json.dumps(sys.path)], check=True)
+
+    def test_implicit_thread_preference_preserves_verbosity_comparisons(self):
+        from joblib import parallel_config
+        from sklearn.metrics.pairwise import pairwise_kernels
+        from dwd.kern_md import KernMD
+
+        calls = []
+        class LimitedVerbosity(int):
+            def __ge__(self, other):
+                calls.append(other)
+                if len(calls) > 1:
+                    raise RuntimeError('Verbosity was compared twice')
+                return super().__ge__(other)
+
+        centered = KernMD().fit(self.X, self.y)
+        with parallel_config(prefer='threads', verbose=LimitedVerbosity(0)):
+            pairwise_kernels(self.X, self.X, metric='linear')
+            expected = calls.copy()
+            self.assertEqual(expected, [10])
+            calls.clear()
+            self.estimator(kernel='linear', kernel_kws={}).fit(self.X, self.y)
+            self.assertEqual(calls, expected)
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, 'Verbosity was compared twice'):
+                centered.decision_function(self.query, prediction_batch_size=1)
+            self.assertEqual(calls, [10, 10])
+
+    def test_registered_default_factory_retains_its_relative_kernel_width(self):
+        from joblib import parallel, parallel_config, register_parallel_backend
+        from joblib.parallel import ThreadingBackend
+        from sklearn.metrics.pairwise import pairwise_kernels
+        from dwd import _kernel_workers, runtime
+
+        activations = []
+        def factory(**kwargs):
+            backend = ThreadingBackend(**kwargs)
+            activations.append(backend)
+            return backend
+
+        def underflows(call):
+            try:
+                call()
+            except FloatingPointError as error:
+                self.assertIn('underflow', str(error))
+                return True
+            return False
+
+        requests = ({'n_jobs': -1}, {'n_jobs': np.int8(-1)}, {})
+        with parallel_config(backend='sequential'):
+            models = [self.estimator(kernel='laplacian', kernel_kws=options).fit(self.X, self.y)
+                      for options in requests]
+        distant = self.query + 1.e7
+        with (patch.dict(parallel.BACKENDS), patch.object(parallel, 'DEFAULT_BACKEND', parallel.DEFAULT_BACKEND),
+              patch.dict('os.environ', LOKY_MAX_CPU_COUNT='2'), parallel_config(n_jobs=-1), np.errstate(under='raise'),
+              patch.object(_kernel_workers, 'available_worker_cpus', return_value=1) as capacity):
+            register_parallel_backend('forwarding', factory, make_default=True)
+            self.assertTrue(underflows(lambda: pairwise_kernels(self.X, distant, metric='laplacian', n_jobs=1)))
+            for options, model in zip(requests, models):
+                with self.subTest(options=options):
+                    activations.clear()
+                    self.assertIsNone(runtime.named_kernel_worker_count_v1(options.get('n_jobs')))
+                    self.assertFalse(activations)
+                    expected = underflows(lambda: pairwise_kernels(self.X, distant, metric='laplacian', **options))
+                    activations.clear()
+                    self.assertEqual(underflows(lambda: model.decision_function(distant)), expected)
+                    self.assertTrue(activations)
+                    capacity.assert_not_called()
+
+    def test_relative_named_kernel_preserves_nested_process_warning_filters(self):
+        import warnings
+        from joblib import Parallel, delayed, parallel_config
+        from dwd import runtime
+
+        with parallel_config(backend='sequential'):
+            model = self.estimator(kernel='laplacian', kernel_kws={'n_jobs': -1}).fit(self.X, self.y)
+        def check():
+            with parallel_config(backend='loky'), warnings.catch_warnings():
+                warnings.filterwarnings('error', message='Loky-backed parallel loops cannot be nested below threads',
+                                        category=UserWarning, module=r'sklearn\.metrics\.pairwise')
+                self.assertIsNone(runtime.named_kernel_worker_count_v1(-1))
+                with self.assertRaisesRegex(UserWarning, 'Loky-backed parallel loops cannot be nested'):
+                    model.decision_function(self.query)
+        Parallel(n_jobs=2, backend='threading')([delayed(check)()])
+
+    def test_named_kernel_width_with_joblib_multiprocessing_disabled(self):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        program = """
+import json, sys
+sys.path[:] = json.loads(sys.argv[1])
+from joblib import _parallel_backends, parallel_config
+from dwd.runtime import named_kernel_worker_count_v1
+assert _parallel_backends.mp is None
+with parallel_config(backend='threading', n_jobs=-1):
+    assert all(named_kernel_worker_count_v1(n) == 1 for n in (None, -1, -2, 2))
+"""
+        subprocess.run([sys.executable, '-IB', '-c', program, json.dumps(sys.path)],
+                       env=dict(os.environ, JOBLIB_MULTIPROCESSING='0'), check=True)
+
     def test_delegated_kernel_workers_use_python_row_indices(self):
         from joblib import parallel_config
         X = np.arange(190, dtype=float)[:, None] / 190

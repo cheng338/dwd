@@ -6,13 +6,17 @@ remain unchanged.
 """
 
 import builtins
-from collections import OrderedDict, deque, namedtuple
+from array import array as BufferArray
+from collections import OrderedDict, UserList, deque, namedtuple
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from copyreg import __newobj_ex__, dispatch_table as registered_reducers
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from decimal import Decimal
 from dis import Bytecode, get_instructions, hasname
-from functools import lru_cache, partial
+from fractions import Fraction
+from functools import lru_cache, partial, update_wrapper
 from hashlib import sha256
 from inspect import CO_VARARGS, CO_VARKEYWORDS, currentframe, getattr_static, isdatadescriptor
 from io import BytesIO
@@ -26,21 +30,30 @@ from sys import implementation, modules, version_info
 from threading import Lock
 from types import (CellType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType,
                    ModuleType, SimpleNamespace)
+from uuid import UUID, SafeUUID
 from weakref import WeakValueDictionary, ref
+from zoneinfo import ZoneInfo
 
 import joblib
 import numpy as np
 from joblib import Parallel
+from numpy.ma.mrecords import MaskedRecords
 from sklearn import get_config, model_selection
+from sklearn.base import BaseEstimator, MetaEstimatorMixin
 from sklearn.model_selection import GridSearchCV, ParameterGrid
 
 from ._fit_state import fit_with_cleanup
+from ._kernel_workers import _process_fallback, joblib_definition, safe_backend_lookup
+from ._label_array import (_StoredText, _UnsupportedNumpyText, _needs_outer_pickle,
+                           _reduce_numpy_text, _stored_value, _supports_numpy_text_class)
+# Existing pickles reference this module-level state restoration function.
+from ._label_array import _restore_fold_scalar_state as _restore_fold_scalar_state
 from ._sparse_search import _check_sparse_search_target, _exact_fold_sparse_values
-from ._validation import check_real_X_y
+from ._validation import _PLAIN_INTEGER_TYPES, _indexed_sequence_kind, check_real_X_y
 from .kern_md import KernMD, kern_md
 
 
-__all__ = ['fit_shared_fold_search']
+__all__ = ['fit_shared_fold_search', 'process_fold_calls']
 _MISSING = object()
 _UNVERIFIED_EXECUTOR = object()
 _CONTEXTMANAGER_CODE = contextmanager(lambda: None).__code__
@@ -713,16 +726,7 @@ class _SharedFoldKernMD(KernMD):
             # Unexpected validator conversion has no private adoption contract.
             return super().fit(checked, y)
         X._store._borrows += 1
-        self.classes_ = np.unique(y)
-        self.n_features_in_ = checked.shape[1]
-        self.kernel_ = self.kernel
-        self.kernel_kws_ = deepcopy(self.kernel_kws)
-        self._Xfit = checked
-        K = self._compute_kernel(self._Xfit)
-        self.dual_coef_, self.intercept_ = kern_md(K, y, naive_bayes=self.naive_bayes)
-        self.intercept_ = np.atleast_1d(self.intercept_)
-        self.dual_coef_ = self.dual_coef_.reshape(1, -1)
-        return self
+        return self._fit_basis(checked, y, kern_md)
 
 
 def _empty_hooks(self, estimator, hook_name, **kwargs):
@@ -988,29 +992,52 @@ def _note_cleanup_error(error, cleanup_error):
         pass
 
 
+def _shared_search_transport(backend):
+    capability = getattr_static(backend, 'supports_sharedmem', False)
+    if capability is True:
+        return True
+    # Joblib can read a caller's capability property during its own selection.
+    # Verify the actual stock threading submission without invoking it again.
+    if (not isinstance(backend, _joblib_backend_type('ThreadingBackend'))
+            or getattr_static(type(capability), '__get__', None) is None
+            or getattr_static(type(backend), '__getattribute__') is not object.__getattribute__
+            or getattr_static(type(backend), '__setattr__') is not object.__setattr__):
+        return False
+    owner = modules.get('joblib._parallel_backends')
+    pool = getattr_static(backend, '_pool', _MISSING)
+    threads = getattr(modules.get('multiprocessing.pool'), 'ThreadPool', None)
+    return (type(owner) is ModuleType and isinstance(threads, type) and vars(owner).get('ThreadPool') is threads
+            and (pool is None or type(pool) is threads)
+            and joblib_definition(getattr_static(backend, 'submit', None), owner, 'PoolManagerMixin.submit')
+            and joblib_definition(getattr_static(backend, '_get_pool', None), owner, 'ThreadingBackend._get_pool'))
+
+
 def _uses_worker_processes(parallelism):
     if parallelism is _UNVERIFIED_EXECUTOR:
         return True  # An entered executor can differ from the active joblib context.
     if isinstance(parallelism, Parallel):
-        # sklearn has already entered this executor. Parallel.__call__ uses
-        # its configured backend and effective count even inside a new context.
-        backend = parallelism._backend
-        return not getattr(backend, 'supports_sharedmem', False) and backend.effective_n_jobs(parallelism.n_jobs) > 1
-    active_backend = getattr(_joblib_parallel, 'get_active_backend', None)
-    if not callable(active_backend):
-        return joblib.effective_n_jobs(parallelism) > 1
-    backend, configured_jobs = active_backend()
+        # Calls with a live executor inspect storage for an already selected
+        # process evaluation. Never consume a backend's count or descriptor.
+        backend = getattr_static(parallelism, '_backend', None)
+        return not _shared_search_transport(backend)
+    if not safe_backend_lookup(require_stock_count=True):
+        return None  # Only sklearn's actual executor may select this backend.
+    backend, configured_jobs = _joblib_parallel.get_active_backend()
     if getattr(backend, 'supports_sharedmem', False):
         return False
     requested_jobs = configured_jobs if parallelism is None else parallelism
     if requested_jobs is None:
-        requested_jobs = backend.default_n_jobs
+        requested_jobs = getattr_static(backend, 'default_n_jobs', None)
     # Parallel converts a context count to int before configuring its backend.
+    if type(requested_jobs) not in (int, bool, float, str) and id(type(requested_jobs)) not in _PLAIN_INTEGER_TYPES:
+        return None  # Leave an application's conversion to the real executor.
     try:
         jobs = int(requested_jobs)
     except (TypeError, ValueError, OverflowError):
         return False  # Let the stock fit report invalid settings in its usual order.
-    return jobs != 0 and backend.effective_n_jobs(jobs) > 1
+    if jobs not in (0, 1) and _process_fallback(backend):
+        return None  # Joblib itself must emit any nested-process warning.
+    return jobs not in (0, 1) and backend.effective_n_jobs(jobs) > 1
 
 
 def _backing_memmap(value):
@@ -1025,14 +1052,19 @@ def _backing_memmap(value):
     return root if isinstance(root, np.memmap) else None
 
 
+class _FileBackedObjectError(ValueError):
+    def __init__(self, message='Process search cannot use file-backed object arrays. '
+                 'Use an in-memory object array, or supply folds as a list '
+                 'or tuple of numeric train/test index arrays.'):
+        super().__init__(message)
+
+
 def _reject_mapped_objects(value, n_jobs):
     # Read storage metadata only. Object slots in a file cannot safely be
     # interpreted as Python references by a process reopening that file.
     if (isinstance(value, np.ndarray) and value.dtype.hasobject and value.base is not None
             and _backing_memmap(value) is not None and _uses_worker_processes(n_jobs)):
-        raise ValueError('Process search cannot use file-backed object arrays. '
-                         'Use an in-memory object array, or supply folds as a list '
-                         'or tuple of numeric train/test index arrays.')
+        raise _FileBackedObjectError()
 
 
 def _map_mode_text(mode):
@@ -1207,11 +1239,21 @@ def _parallel_pandas_index(index, pd, n_jobs, check_only, bind=None, parents=())
 
 
 def _parallel_search_features(value, n_jobs, *, check_only=False, process=True):
-    """Prepare an exact DataFrame for transport and lossless fold selection."""
+    """Prepare supported feature storage for transport and fold selection."""
     pd = modules.get('pandas')
     if type(value) is not getattr(pd, 'DataFrame', None):
+        if process and _pandas_search_argument(value, pd):
+            return _prepare_pandas_argument(value, pd, n_jobs, check_only=check_only)
         return _parallel_search_input(value, n_jobs)
+    if process:
+        _check_pandas_attrs(value, n_jobs, check_only)
+    return _parallel_pandas_table(value, pd, n_jobs, check_only, process, features=True)
 
+
+def _parallel_pandas_table(value, pd, n_jobs, check_only, process, *, features=False):
+    """Preserve the table's native state, substituting only affected arrays."""
+    kind = type(value)
+    series = kind is pd.Series
     manager = value._mgr
     blocks = getattr(manager, 'blocks', None)
     if not process and (blocks is None or not manager.any_extension_types):
@@ -1220,43 +1262,1248 @@ def _parallel_search_features(value, n_jobs, *, check_only=False, process=True):
     if blocks is None:
         # Older pandas also has a manager with one stored array per column.
         arrays = getattr(manager, 'arrays', None)
-        if arrays is None or len(arrays) != value.shape[1]:
-            raise ValueError('Cannot inspect this pandas DataFrame storage manager for process search.')
+        if arrays is None or len(arrays) != (1 if series else value.shape[1]):
+            raise ValueError('Cannot inspect this pandas storage manager for process search.')
     else:
         arrays = (block.values for block in blocks)
 
     replacements = {}
     for position, values in enumerate(arrays):
         prepared = _parallel_pandas_values(values, pd, n_jobs, check_only) if process else values
-        if blocks is not None and not check_only:
+        if features and blocks is not None and not check_only:
             prepared = _exact_fold_sparse_values(prepared, pd)
         if prepared is not values:
             replacements[position] = prepared
     index = _parallel_pandas_index(value.index, pd, n_jobs, check_only) if process else value.index
-    columns = _parallel_pandas_index(value.columns, pd, n_jobs, check_only) if process else value.columns
-    if not replacements and index is value.index and columns is value.columns:
+    columns = None if series else value.columns
+    prepared_columns = _parallel_pandas_index(columns, pd, n_jobs, check_only) if process and not series else columns
+    if not replacements and index is value.index and prepared_columns is columns:
         return value
 
     # Preserve pandas' pickle metadata. DataFrame.copy(deep=False) also
     # deep-copies attrs, which can reject objects that loky can serialize.
-    state = pd.DataFrame.__getstate__(value)
+    state = kind.__getstate__(value)
     state['_mgr'] = manager.copy(deep=False)
-    result = object.__new__(pd.DataFrame)
-    pd.DataFrame.__setstate__(result, state)
+    result = object.__new__(kind)
+    kind.__setstate__(result, state)
     if index is not value.index:
         result.index = index
-    if columns is not value.columns:
-        result.columns = columns
+    if prepared_columns is not columns:
+        result.columns = prepared_columns
     if replacements:
         if blocks is None:
             for position, prepared in replacements.items():
-                result.isetitem(position, prepared)
+                if series:
+                    result._mgr.arrays[position] = prepared
+                else:
+                    result.isetitem(position, prepared)
         else:
             result_blocks = list(result._mgr.blocks)
             for position, prepared in replacements.items():
                 result_blocks[position] = blocks[position].make_block_same_class(prepared)
             result._mgr.blocks = tuple(result_blocks)
     return result
+
+
+def _pandas_search_argument(value, pd):
+    if pd is None:
+        return False
+    kind = type(value)
+    return (kind in (pd.Series, pd.DataFrame) or issubclass(kind, pd.Index)
+            or (type.__subclasscheck__(pd.api.extensions.ExtensionArray, kind) and kind in (
+                pd.Categorical, pd.arrays.IntervalArray, pd.arrays.SparseArray, pd.arrays.StringArray,
+                pd.arrays.IntegerArray, pd.arrays.FloatingArray, pd.arrays.BooleanArray,
+                pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray, pd.arrays.PeriodArray)))
+
+
+def _check_pandas_attrs(value, jobs, check_only):
+    # Opaque metadata retains its own transport. Check arrays explicitly
+    # stored in ordinary metadata containers before submitting the frame.
+    pending = [vars(value).get('_attrs')]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if issubclass(type(item), np.ndarray):
+            _reject_mapped_objects(item, jobs)
+            if not check_only and _needs_process_snapshot(item, jobs):
+                raise ValueError('Use owning arrays for mapped pandas attrs.')
+        elif type(item) is dict:
+            pending.extend(dict.values(item))
+        elif _standard_sequence(type(item)):
+            pending.extend(_sequence_storage(item))
+
+
+def _prepare_pandas_argument(value, pd, jobs, *, check_only=False):
+    if type(value) in (pd.Series, pd.DataFrame):
+        _check_pandas_attrs(value, jobs, check_only)
+        return _parallel_pandas_table(value, pd, jobs, check_only, True)
+    if issubclass(type(value), pd.Index):
+        return _parallel_pandas_index(value, pd, jobs, check_only)
+    return _parallel_pandas_values(value, pd, jobs, check_only)
+
+
+def _standard_sequence(kind):
+    # Range, string and buffer sequences cannot contain boxed object slots.
+    # Opaque indexables retain their own iteration and pickle protocols.
+    return issubclass(kind, (list, tuple, deque)) or kind is UserList
+
+
+def _application_sequence(value):
+    # Use the classifier's sequence admission without evaluating a wrapper's
+    # iterator, positional access, NumPy conversion or Array API namespace.
+    kind = type(value)
+    return (not issubclass(kind, (np.ndarray, np.generic, str, bytes, bytearray, memoryview, BufferArray, range))
+            and getattr_static(kind, '__getitem__', None) is not None
+            and getattr_static(kind, '__len__', None) is not None
+            and getattr_static(kind, '__array_namespace__', None) is None
+            and _indexed_sequence_kind(kind) is not None)
+
+
+def _sequence_storage(value):
+    kind = type(value)
+    if kind is UserList:
+        # The stored data and any ordinary attributes travel with UserList.
+        return (vars(value),)
+    if issubclass(kind, list):
+        return list.__iter__(value)
+    if issubclass(kind, tuple):
+        return tuple.__iter__(value)
+    return deque.__iter__(value)
+
+
+_NATIVE_FOLD_ATOMS = frozenset(map(id, (type(None), str, bytes, bool, int, float, complex, range,
+                                         bytearray, memoryview, BufferArray)))
+
+
+def _native_fold_atom(value):
+    kind = type(value)
+    if id(kind) in _NATIVE_FOLD_ATOMS:
+        return True
+    if issubclass(kind, np.generic):
+        dtype = np.generic.dtype.__get__(value)
+        return kind is dtype.type and dtype.kind in 'biufcmMSU' and dtype.metadata is None
+    return False
+
+
+def _fold_input_candidate(value):
+    """Skip direct primitive inputs and plain non-object NumPy buffers in constant time."""
+    if type(value) in (np.ndarray, np.memmap):
+        return value.dtype.hasobject or value.dtype.metadata is not None
+    return _boxed_text_scalar(value) or not _native_fold_atom(value)
+
+
+def _boxed_text_target(value, pd, *, inspect_buffers=False, text_classes=None, target_labels=None):
+    """Inspect native containers when deciding whether an opaque transport is safe."""
+    seen = set()
+    requires_transport = False
+    stack = [iter((value,))]
+    while stack:
+        item = next(stack[-1], _MISSING)
+        if item is _MISSING:
+            stack.pop()
+            continue
+        kind = type(item)
+        if kind is set or kind is frozenset:
+            # Set members are checked by the lossless pickler at transfer,
+            # including members changed after the splitter submitted the job.
+            if inspect_buffers:
+                requires_transport = True
+                if target_labels is not None and len(stack) > 1:
+                    target_labels[id(item)] = item
+            continue
+        if _boxed_text_scalar(item):
+            if target_labels is not None:
+                target_labels[id(item)] = item
+            if text_classes is not None and kind is not np.str_ and kind is not np.bytes_:
+                text_classes[id(kind)] = kind
+            if not inspect_buffers:
+                return True
+            requires_transport = True
+            continue
+        if _native_fold_atom(item):
+            continue
+        if id(item) in seen:
+            continue
+        if issubclass(kind, np.ndarray):
+            dtype = np.ndarray.dtype.__get__(item)
+            if inspect_buffers and (kind not in (np.ndarray, np.memmap) or dtype.metadata is not None):
+                requires_transport = True
+            if inspect_buffers and _needs_process_snapshot(item, _UNVERIFIED_EXECUTOR):
+                requires_transport = True
+            if not dtype.hasobject:
+                continue
+            _reject_mapped_objects(item, _UNVERIFIED_EXECUTOR)
+            if np.ndarray.dtype.__get__(item).fields is not None:
+                requires_transport = True
+                continue
+            children = np.ndarray.flat.__get__(item)
+        elif _standard_sequence(kind):
+            if kind not in (list, tuple, deque, UserList):
+                requires_transport = True
+            children = _sequence_storage(item)
+        elif kind is dict:
+            children = (part for pair in dict.items(item) for part in pair)
+        elif pd is not None and _pandas_search_argument(item, pd):
+            children = _pandas_storage_items(item, pd)
+            if children is None:
+                requires_transport = True
+                continue
+        elif target_labels is not None and pd is not None and kind is getattr(pd.arrays, 'NumpyExtensionArray', None):
+            # This pandas array owns an ordinary ndarray. Keep the existing
+            # portable reduction while observing its actual scalar entries.
+            children = (item._ndarray,)
+            requires_transport = True
+        elif inspect_buffers and _stock_sparse_input(item):
+            # Standard SciPy matrices/arrays retain data and positions in
+            # ordinary attributes. Never densify the matrix to examine them.
+            children = (vars(item),)
+        elif inspect_buffers or _application_sequence(item):
+            # An opaque object can contribute any mixture of scalars and
+            # arrays to its native reduction. Guard what it actually emits
+            # without pre-calling iteration, items(), providers or pickle hooks.
+            requires_transport = True
+            if target_labels is not None and len(stack) > 1 and not _application_sequence(item):
+                target_labels[id(item)] = item
+            continue
+        else:
+            continue
+        seen.add(id(item))
+        stack.append(iter(children))
+    return requires_transport
+
+
+def _boxed_text_scalar(value):
+    kind = type(value)
+    if issubclass(kind, np.str_):
+        return kind is not np.str_ or str.endswith(value, '\0')
+    if issubclass(kind, np.bytes_):
+        return kind is not np.bytes_ or bytes.endswith(value, b'\0')
+    return False
+
+
+@lru_cache(maxsize=1)
+def _scipy_sparse_types(sparse):
+    return tuple(cls for format_ in ('csr', 'csc', 'bsr', 'coo', 'dia', 'lil', 'dok')
+                 for suffix in ('matrix', 'array')
+                 if isinstance(cls := getattr(sparse, f'{format_}_{suffix}', None), type))
+
+
+def _stock_sparse_input(value):
+    sparse = modules.get('scipy.sparse')
+    return sparse is not None and type(value) in _scipy_sparse_types(sparse)
+
+
+def _pandas_storage_items(value, pd):
+    """Expose only the supported storage, labels and names to a finite graph walk."""
+    kind = type(value)
+    if kind in (pd.Series, pd.DataFrame):
+        return (*value.axes, *value._mgr.arrays, value.name if kind is pd.Series else None,
+                vars(value).get('_attrs'))
+    if kind is pd.RangeIndex:
+        return (value.name,)
+    if kind is pd.MultiIndex:
+        return (*value.names, *value.levels, *value.codes)
+    if kind is pd.IntervalIndex:
+        return value.name, value.left, value.right
+    if kind in (pd.Index, pd.DatetimeIndex, pd.TimedeltaIndex, pd.PeriodIndex, pd.CategoricalIndex):
+        return value.name, value._data
+    if issubclass(kind, pd.Index):
+        return None
+    if kind is pd.Categorical:
+        return value._ndarray, value.categories
+    items = [value.fill_value] if kind is pd.arrays.SparseArray else []
+    _parallel_pandas_values(value, pd, _UNVERIFIED_EXECUTOR, True,
+                            bind=lambda array, parents: items.append(array))
+    return items
+
+
+def _composite_transport_required(value, pd, *, text_classes=None, target_labels=None):
+    return _boxed_text_target(value, pd, inspect_buffers=True, text_classes=text_classes, target_labels=target_labels)
+
+
+def _backend_scatter_array(value):
+    """Can a backend transfer this direct numeric array with its own reducer?"""
+    kind = type(value)
+    if type(kind) is not type or kind in (np.ndarray, np.memmap) or not issubclass(kind, np.ndarray):
+        return False
+    dtype = np.ndarray.dtype.__get__(value)
+    if dtype.kind not in 'biufcmM' or dtype.metadata is not None:
+        return False
+    # A subclass can carry boxed scalars or private mappings outside its
+    # numeric buffer. Read only native storage, never an application hook.
+    for cls in type.__getattribute__(kind, '__mro__'):
+        if cls is np.ndarray:
+            break
+        fields = type.__getattribute__(cls, '__dict__')
+        slots = fields.get('__slots__', ())
+        if type(slots) is not tuple or slots:
+            return False
+        if '__dict__' in fields:
+            storage = fields['__dict__']
+            if (type(storage) is not GetSetDescriptorType or storage.__objclass__ is not cls
+                    or storage.__name__ != '__dict__' or storage.__get__(value)):
+                return False
+    while issubclass(type(value), np.ndarray):
+        base = np.ndarray.base.__get__(value)
+        if base is None:
+            return np.ndarray.flags.__get__(value).owndata
+        value = base
+    return False
+
+
+class _OpaqueFoldText(ValueError):
+    """A worker cannot reconstruct the caller's NumPy scalar subclass safely."""
+
+
+def _reduce_text_scalar(value):
+    try:
+        return _reduce_numpy_text(value)
+    except _UnsupportedNumpyText as error:
+        raise _OpaqueFoldText('Cannot preserve this NumPy text subclass in process folds. Use a shared-memory '
+                              'backend or supply ordinary text labels with the intended payload.') from error
+
+
+class _NonBuiltinFoldValue(Exception):
+    pass
+
+
+class _BuiltinFoldPickler(Pickler):
+    # CPython serializes its exact built-in containers and atoms before
+    # consulting reducers. Reject everything else before running a user hook.
+    def reducer_override(self, value):
+        raise _NonBuiltinFoldValue
+
+
+# The separate CPython stream needs the same writer, effective protocol and
+# buffer configuration as the initialized loky pickler. Hash the actual
+# loky initializer and table setup, plus cloudpickle's initializer and dump
+# when selected. Unrecognized implementations use the configured stream.
+# Generated on CPython 3.11, 3.12 and 3.14 with joblib 1.6:
+# sha256(marshal_dumps(_fold_code_data(tuple(fn.__code__ for fn in methods)), 2))
+_BUILTIN_FOLD_DRIVERS = frozenset({
+    '17ee5958c64dd5ab605380b183d1ead9d010be47b06d06304c7a40fd52331b5d',
+    '078f0ccd0e1a490263718c1bcc9c8bd8dcc41a1a0ccfcb9dbb4f243414e3069c',
+    '0bc1fa9289302f60ee0197ceda3cbcac47f22e0a7591f46eab4383f2615e8437',
+    'e0f47e42845f53058432d4bcfc8bc7d1ceb43557e3ed7890f5661353ff76f4f7',
+    '10e64f4fc482ca2120ec25e64cb63c1f40331d8c7b61bb334b20c86587675fab',
+    'ebf77caaca77d3bf0d9e17ba665b739f57d22251b126b2104f96b65804c03173',
+})
+_LAST_BUILTIN_FOLD_DRIVERS = (), False
+
+
+def _builtin_fold_driver(*methods):
+    global _LAST_BUILTIN_FOLD_DRIVERS
+    codes = tuple(method.__code__ for method in methods)
+    known, supported = _LAST_BUILTIN_FOLD_DRIVERS
+    if len(codes) == len(known) and all(code is previous for code, previous in zip(codes, known)):
+        return supported
+    try:
+        digest = sha256(marshal_dumps(_fold_code_data(codes), 2)).hexdigest()
+    except (ValueError, RuntimeError, PermissionError):
+        return False
+    supported = digest in _BUILTIN_FOLD_DRIVERS
+    _LAST_BUILTIN_FOLD_DRIVERS = codes, supported
+    return supported
+
+
+def _stock_builtin_fold_stream(base, pickler, selected_dump):
+    if implementation.name != 'cpython' or not _stock_loky_pickler(base):
+        return False
+    reduction = modules['joblib.externals.loky.backend.reduction']
+    parent, = base.__bases__
+    prefix = 'set_loky_pickler.<locals>.CustomizablePickler.'
+    init = getattr_static(base, '__init__', None)
+    setup = getattr_static(base, '_set_dispatch_table', None)
+    if (not joblib_definition(init, reduction, prefix + '__init__')
+            or not joblib_definition(setup, reduction, prefix + '_set_dispatch_table')
+            or any(getattr_static(base, name, None) is not getattr_static(Pickler, name, None)
+                   for name in ('__new__', '__getattribute__', '__getattr__', '__setattr__', 'persistent_id', 'fast'))
+            or getattr_static(base, '_loky_pickler_cls', None) is not parent
+            or not init.__closure__ or init.__builtins__ is not vars(builtins) or setup.__builtins__ is not vars(builtins)
+            or not init.__defaults__ or init.__defaults__[0] is not None):
+        return False
+    try:
+        if init.__closure__[0].cell_contents is not parent:
+            return False
+    except ValueError:
+        return False
+    if parent is Pickler:
+        if pickler is None:
+            return selected_dump is Pickler.dump and _builtin_fold_driver(init, setup)
+        original = Pickler.dump.__get__(pickler, type(pickler))
+        return (type(selected_dump) is type(original) and selected_dump == original
+                and _builtin_fold_driver(init, setup))
+    if pickler is None:
+        dump = selected_dump
+    elif type(selected_dump) is MethodType and selected_dump.__self__ is pickler:
+        dump = selected_dump.__func__
+    else:
+        return False
+    module = modules.get(parent.__module__)
+    parent_init = getattr_static(parent, '__init__', None)
+    if (type(module) is not ModuleType or parent.__bases__ != (Pickler,)
+            or not joblib_definition(parent_init, module, 'Pickler.__init__') or not parent_init.__closure__
+            or parent_init.__defaults__ is None or len(parent_init.__defaults__) != 2
+            or any(default is not None for default in parent_init.__defaults__) or parent_init.__builtins__ is not vars(builtins)
+            or not joblib_definition(dump, module, 'Pickler.dump') or not dump.__closure__
+            or dump.__builtins__ is not vars(builtins) or vars(module).get('super', super) is not super):
+        return False
+    try:
+        return (dump.__closure__[0].cell_contents is parent and parent_init.__closure__[0].cell_contents is parent
+                and _builtin_fold_driver(init, setup, parent_init, dump))
+    except ValueError:
+        return False
+
+
+_PLAIN_FOLD_TYPES = frozenset((str, int, bytes, float, bool, type(None), tuple, list, dict, OrderedDict,
+                              set, frozenset, type))
+
+# Some platforms provide distinct NumPy scalar classes with the same storage
+# code. NumPy pickles the storage code of their dtype, including in the
+# reduction of a scalar. Its single-character type code preserves the class.
+_ALIASED_FOLD_NUMBERS = frozenset(
+    id(dtype.type) for dtype in map(np.dtype, np.typecodes['AllInteger'] + np.typecodes['AllFloat'])
+    if dtype.type is not np.dtype(dtype.str).type
+)
+_NUMPY_FOLD_VIEWS = frozenset(map(id, (np.ma.MaskedArray, MaskedRecords, np.matrix, np.recarray)))
+_FOLD_OBJECT_DTYPES = (type(np.dtype(object)), type(np.dtype('V0')))
+_FOLD_STRING_DTYPE = getattr(np.dtypes, 'StringDType', None)
+
+
+def _fold_view_mapping_fields(array, view_states):
+    # MaskedArray imports a memmap's live OS handle into its instance dict
+    # and option dictionaries. Only inherited fields follow the worker's map.
+    attributes = vars(array)
+    handle = attributes.get('_mmap')
+    if type(handle) is not mmap:
+        return ()
+    root = _backing_memmap(array)
+    if root is None or root._mmap is not handle:
+        return ()
+    mapping_fields = []
+    for fields in (attributes, attributes.get('_optinfo'), attributes.get('_basedict')):
+        if (type(fields) is not dict or fields.get('_mmap') is not handle
+                or any(fields is previous for previous, _ in mapping_fields)):
+            continue
+        keys = tuple(k for k in ('_mmap', 'mode', 'offset', 'filename')
+                     if fields.get(k, _MISSING) is getattr(root, k))
+        if id(fields) not in view_states:
+            view_states[id(fields)] = {k: v for k, v in fields.items() if k not in keys}
+        mapping_fields.append((fields, keys))
+    return mapping_fields
+
+
+def _set_fold_view_state(array, state):
+    # Assign the dictionary itself. Its values, or the dictionary, can also
+    # occur elsewhere in this fold (e.g. a calibration object or the mask).
+    attributes, readonly, mapping_fields = state
+    object.__setattr__(array, '__dict__', attributes)
+    if mapping_fields:
+        root = _backing_memmap(array)
+        for fields, keys in mapping_fields:
+            fields.update((key, getattr(root, key, None)) for key in keys)
+    for member in readonly:
+        np.ndarray.setflags(member, write=False)
+
+
+def _new_object_fold_array(shape, dtype, strides, offset, count, owner_dtype):
+    # NumPy initializes and releases every Python reference in this owner,
+    # including slots between selected records and in packed object fields.
+    owner = np.empty(count, dtype=owner_dtype)
+    return np.ndarray(shape, dtype=dtype, buffer=owner, strides=strides, offset=offset)
+
+
+def _set_object_fold_values(array, state):
+    values, writable = state
+    array[...] = values
+    if not writable:
+        array.setflags(write=False)
+
+
+def _reduce_object_fold_array(array):
+    # Serialize only selected elements, in this pickle's memo. Applying the
+    # state after construction lets a cell refer back to its own array.
+    strides = array.strides
+    width = array.itemsize
+    owner_dtype = array.dtype
+    active = [(size, step) for size, step in zip(array.shape, strides) if size > 1]
+    if array.size and any(step % width for _, step in active):
+        owner = array
+        while isinstance(owner.base, np.ndarray):
+            owner = owner.base
+        pitch = owner.itemsize or width
+        inner = [(size, step) for size, step in active if step % pitch]
+        field_width = width + sum((size - 1) * abs(step) for size, step in inner)
+        if field_width <= pitch and all(step % width == 0 for _, step in inner):
+            # Place a typed field at the start of each fresh record. Outer
+            # steps advance by whole records, and every inner position is a
+            # whole typed slot in the field. No caller bytes supply references.
+            field = (array.dtype, (field_width // width,))
+            owner_dtype = np.dtype(dict(names=['values'], formats=[field], offsets=[0], itemsize=pitch))
+        else:
+            # For an irregular layout with no such typed record, preserve
+            # NumPy's compact physical iteration order using independent slots.
+            layout = np.empty_like(array, dtype=np.uint8, order='K')
+            strides = tuple(step * width for step in layout.strides)
+    steps = [(size - 1) * step for size, step in zip(array.shape, strides)] if array.size else ()
+    low, high = sum(min(0, step) for step in steps), sum(max(0, step) for step in steps)
+    record_width = owner_dtype.itemsize
+    offset = -low
+    count = (offset + high + width + record_width - 1) // record_width
+    distinct = tuple(slice(0, 1) if step == 0 else slice(None) for step in strides)
+    values = np.array(array[distinct] if distinct else array, order='C', copy=True)
+    args = array.shape, array.dtype, strides, offset, count, owner_dtype
+    return _new_object_fold_array, args, (values, array.flags.writeable), None, None, _set_object_fold_values
+
+
+def _new_string_fold_array(shape, dtype, axes, reversed_axes, full_shape):
+    # StringDType must allocate its own string arena. NumPy axis operations
+    # on that allocation are valid for both inline and heap-backed strings.
+    owner = np.empty(tuple(shape[axis] for axis in axes), dtype=dtype)
+    array = owner.transpose(tuple(axes.index(axis) for axis in range(len(shape))))
+    if reversed_axes:
+        array = np.flip(array, axis=reversed_axes)
+    if shape != full_shape:
+        array = np.broadcast_to(array, full_shape)
+        array.setflags(write=True)
+    return array
+
+
+def _set_string_fold_values(array, state):
+    values, writable, typed_na = state
+    if typed_na:
+        # A typed assignment carries NumPy's actual missing bit through to
+        # the destination, even for a legitimate string equal to its sentinel.
+        values = np.asarray(values, dtype=_FOLD_STRING_DTYPE(na_object=None, coerce=False))
+    # Populate each broadcast element once.
+    indices = tuple(slice(0, size) for size in values.shape)
+    array[indices if indices else Ellipsis] = values
+    if not writable:
+        array.setflags(write=False)
+
+
+def _reduce_string_fold_array(array):
+    distinct = tuple(slice(0, 1) if step == 0 else slice(None) for step in array.strides)
+    selected = array[distinct] if distinct else array
+    # NumPy can generate a real string equal to a string-like sentinel. A
+    # custom non-string marker can also compare equal to text on assignment.
+    typed_na = getattr(array.dtype, 'na_object', None) is not None
+    if typed_na:
+        selected = selected.astype(_FOLD_STRING_DTYPE(na_object=None, coerce=False), order='C')
+    values = np.asarray(selected, dtype=object, order='C')
+    axes = tuple(sorted(range(array.ndim), key=lambda i: abs(array.strides[i]), reverse=True))
+    reversed_axes = tuple(i for i, step in enumerate(array.strides) if step < 0)
+    args = values.shape, array.dtype, axes, reversed_axes, array.shape
+    return _new_string_fold_array, args, (values, array.flags.writeable, typed_na), None, None, _set_string_fold_values
+
+
+def _portable_fold_pickle(value, protocol, buffers=None, frozen=None, set_features=False, share_text=False,
+                          prepare_buffer=None):
+    from joblib.externals.loky.backend.reduction import get_loky_pickler
+    base = get_loky_pickler()
+    native = getattr(base, 'reducer_override', None)
+    view_states = {}
+    class FoldPickler(base):
+        def reducer_override(self, item):
+            if _boxed_text_scalar(item):
+                return _reduce_text_scalar(item)
+            if prepare_buffer is not None and issubclass(type(item), np.dtype):
+                if item.isbuiltin == 1:
+                    return np.dtype, (item.char,)
+                if id(item.type) in _ALIASED_FOLD_NUMBERS:
+                    # Keep the original byte order, metadata and non-builtin
+                    # descriptor state, changing only the lossy constructor code.
+                    make, args, state = item.__reduce__()
+                    return make, (item.char, *args[1:]), state
+            if issubclass(type(item), np.ndarray):
+                _reject_mapped_objects(item, _UNVERIFIED_EXECUTOR)
+                plain = prepare_buffer is not None and type(item) is np.ndarray
+                string_layout = plain and type(item.dtype) is _FOLD_STRING_DTYPE
+                object_layout = (plain and item.dtype.hasobject and type(item.dtype) in _FOLD_OBJECT_DTYPES
+                                 and (not item.flags.writeable or
+                                      not (item.flags.c_contiguous or item.flags.f_contiguous)))
+                if (object_layout or string_layout or
+                        prepare_buffer is not None and id(type(item)) in _NUMPY_FOLD_VIEWS):
+                    if native is not None:
+                        reduced = native(self, item)
+                        if reduced is not NotImplemented:
+                            return reduced
+                    registered = _registered_reducer(self, type(item), _MISSING)
+                    if registered is not _MISSING:
+                        return registered(item)
+                    if object_layout:
+                        return _reduce_object_fold_array(item)
+                    if string_layout:
+                        return _reduce_string_fold_array(item)
+                    # NumPy's subclass pickle can byteswap the buffer and
+                    # omit mask flags or application attributes. Rebuild only
+                    # these stock views, then attach their state in this memo.
+                    attributes = vars(item)
+                    if '__reduce_ex__' in attributes or '__reduce__' in attributes:
+                        return NotImplemented
+                    members = [item]
+                    mapping_fields = ()
+                    if type(item) in (np.ma.MaskedArray, MaskedRecords):
+                        members.extend((attributes.get('_mask'), attributes.get('_fill_value')))
+                        mapping_fields = _fold_view_mapping_fields(item, view_states)
+                    readonly = tuple(member for member in members
+                                     if (type(member) in (np.ndarray, np.memmap) or member is item)
+                                     and not member.flags.writeable)
+                    return (np.ndarray.view, (prepare_buffer(item, plain_view=True), type(item)),
+                            (attributes, readonly, mapping_fields), None, None, _set_fold_view_state)
+            return NotImplemented if native is None else native(self, item)
+
+    stream = BytesIO()
+    pickler = FoldPickler(stream, protocol=protocol)
+    if buffers is not None:
+        positions = {}
+        # Fixed-width text arrays contain raw code units; individual boxed text
+        # values still take the lossless scalar path in the fold pickler.
+        buffer_kinds = 'biufcmMSUV' if prepare_buffer is not None else 'biufcmM'
+
+        def native_buffer(item):
+            kind = type(item)
+            if kind is dict and view_states and id(item) in view_states:
+                return None, view_states[id(item)]
+            # Leave these values to pickle, including traversal of their contents.
+            # Only ordinary metaclasses can use this lookup without calling user hooks.
+            if type(kind) is type and kind in _PLAIN_FOLD_TYPES:
+                return None
+            if (share_text and (kind is np.str_ or kind is np.bytes_ or share_text != 'base'
+                                and _boxed_text_scalar(item) and _supports_numpy_text_class(kind))):
+                # This representative also occurs outside this argument's
+                # private stream, for example in the scorer's keyword dict.
+                key = id(item)
+                if key not in positions:
+                    positions[key] = item, len(buffers)
+                    buffers.append(item)
+                return positions[key][1]
+            if (kind not in (np.ndarray, np.memmap) or item.dtype.kind not in buffer_kinds
+                    or item.dtype.kind == 'V' and (item.dtype.hasobject or not item.itemsize)
+                    or prepare_buffer is None and item.dtype.metadata is not None):
+                return None
+            # Keep numeric feature blocks on the actual queue's native
+            # memmapping path, even when one axis needs lossless scalar pickle.
+            key = id(item)
+            if key not in positions:
+                prepared = (_parallel_search_input(item, _UNVERIFIED_EXECUTOR)
+                            if prepare_buffer is None else prepare_buffer(item))
+                index = len(buffers)
+                # Keep the dtype in the argument memo, including references
+                # to it from a fitted estimator or an explicit parameter.
+                if prepare_buffer is not None:
+                    index = index, item.dtype
+                positions[key] = item, index
+                buffers.append(prepared)
+            return positions[key][1]
+
+        if frozen is None:
+            pickler.persistent_id = native_buffer
+        else:
+            def shared_object(item):
+                shared = frozen.reference(item)
+                if shared is _MISSING:
+                    return native_buffer(item)
+                if (share_text and type(shared) is _StoredText
+                        and (share_text != 'base' or type(shared.value) in (np.str_, np.bytes_))):
+                    shared = shared.value
+                key = id(shared)
+                if key not in positions:
+                    positions[key] = shared, len(buffers)
+                    buffers.append(shared)
+                return positions[key][1]
+
+            pickler.persistent_id = shared_object
+    # A constructor or descriptor may select a different callable on this
+    # instance. Resolve it once, after installing the ordinary buffer policy.
+    dump = pickler.dump
+    if (set_features and frozen is None and _stock_builtin_fold_stream(base, pickler, dump)
+            and not Pickler.fast.__get__(pickler)):
+        # Use one private memo for the actual graph at transfer. Its mutable
+        # rows can previously have appeared in another part of the batch.
+        with BytesIO() as ordinary:
+            try:
+                _BuiltinFoldPickler(ordinary, protocol=protocol).dump(value)
+            except (_NonBuiltinFoldValue, RecursionError, PicklingError):
+                pass
+            else:
+                return ordinary.getvalue()
+    dump(value)
+    if frozen is not None and frozen.unresolved:
+        # Reuse this pickler's memo. Asking the original target or label
+        # for a second reduction could repeat user hooks or change its state.
+        pickler.dump(tuple(frozen.unresolved.values()))
+    return stream.getvalue()
+
+
+def _restore_fold_buffers(data, buffers, layout=None, typed_views=False):
+    stream = Unpickler(BytesIO(data))
+    if typed_views:
+        arrays = list(buffers)
+
+        def resolve(key):
+            index, dtype = key
+            if index is None:
+                return dtype  # A masked array's worker-side option dictionary.
+            array = arrays[index]
+            if array.dtype is not dtype:
+                arrays[index] = array = array.view(dtype)
+            return array
+
+        stream.persistent_load = resolve
+    else:
+        stream.persistent_load = buffers.__getitem__
+    value = stream.load()
+    return _RestoredFoldTarget(value, stream.load(), layout) if layout is not None else value
+
+
+_RestoredFoldTarget = namedtuple('_RestoredFoldTarget', 'value labels layout')
+_FoldClassSources = namedtuple('_FoldClassSources', 'arrays uncertain kinds replacement', defaults=(None,))
+
+
+def _dateutil_zone_kind(kind):
+    tz = modules.get('dateutil.tz')
+    implementation = modules.get('dateutil.tz.tz')
+    if type(tz) is ModuleType and type(implementation) is ModuleType:
+        for name in ('tzutc', 'tzoffset', 'tzfile', 'tzlocal'):
+            if kind is vars(tz).get(name) and kind is vars(implementation).get(name):
+                return name
+        bundled = modules.get('dateutil.zoneinfo')
+        if (type(bundled) is ModuleType and kind is vars(bundled).get('tzfile')
+                and kind.__bases__ == (vars(implementation).get('tzfile'),)
+                and vars(implementation).get('tzfile') is vars(tz).get('tzfile')):
+            return 'tzfile'
+    return None
+
+
+def _native_label_reducer(kind, *, extra_metaclass=None, require_reference=True):
+    """Check process reducer overrides and, when needed, by-reference class transfer."""
+    if (type(kind) is not type and type(kind) is not extra_metaclass and kind is not Fraction and _dateutil_zone_kind(kind) is None
+            or any(kind is cls for cls in registered_reducers)):
+        return False
+    # An interactive or by-value class can itself emit arbitrary captured
+    # objects. Leave that complete class definition to the guarded pickler.
+    if require_reference:
+        if type(kind.__module__) is not str or type(kind.__qualname__) is not str:
+            return False
+        module = modules.get(kind.__module__)
+        if (type(module) is not ModuleType or kind.__module__ == '__main__'
+                or vars(module).get(kind.__qualname__) is not kind):
+            return False
+    loky = modules.get('joblib.externals.loky.backend.reduction')
+    if any(kind is cls for cls in getattr(loky, '_dispatch_table', ())):
+        return False
+    cloud = getattr(loky, 'cloudpickle', None)
+    cloud_reducers = getattr_static(getattr(cloud, 'CloudPickler', None), '_dispatch_table', None)
+    if type(cloud_reducers) is not dict or any(kind is cls for cls in cloud_reducers):
+        return False
+    if not require_reference:
+        return True
+    by_value = getattr(cloud, 'list_registry_pickle_by_value', None)
+    return callable(by_value) and not any(kind.__module__ == name or kind.__module__.startswith(name + '.')
+                                          for name in by_value())
+
+
+def _passive_target_class(kind):
+    """Whether native instance state can be inspected without application hooks."""
+    if type(kind) is not type:
+        return False
+    if issubclass(kind, (np.str_, np.bytes_)):
+        if not _supports_numpy_text_class(kind):
+            return False
+        base = np.str_ if issubclass(kind, np.str_) else np.bytes_
+    else:
+        base = kind.__base__
+        if base is not object and base is not str and base is not bytes and base is not int:
+            return False
+        hooks = ('__new__', '__reduce__', '__reduce_ex__', '__getstate__', '__setstate__',
+                 '__getnewargs__', '__getnewargs_ex__', '__getattribute__', '__getattr__')
+        if any(getattr_static(kind, name, _MISSING) is not getattr_static(base, name, _MISSING)
+               for name in hooks):
+            return False
+    slotnames = set()
+    for cls in kind.__mro__:
+        if cls is base:
+            break
+        members = vars(cls)
+        if '__dict__' in members and type(members['__dict__']) is not GetSetDescriptorType:
+            return False
+        slots = members.get('__slots__', ())
+        if type(slots) is str:
+            slots = (slots,)
+        if type(slots) not in (tuple, list) or any(
+                type(name) is not str or name not in ('__dict__', '__weakref__')
+                and type(members.get(name)) is not MemberDescriptorType for name in slots):
+            return False
+        slotnames.update(name for name in slots if name not in ('__dict__', '__weakref__'))
+    cached = vars(kind).get('__slotnames__', _MISSING)
+    if cached is not _MISSING and (type(cached) is not list or any(type(s) is not str for s in cached)
+                                    or set(cached) != slotnames):
+        return False
+    return True
+
+
+def _dateutil_stock_hooks(kind, owners):
+    """Check the actual methods, including a bundled class's inherited TZif reducer."""
+    if any(getattr_static(kind, hook, _MISSING) is not _MISSING for hook in
+           ('__getattr__', '__getnewargs__', '__getnewargs_ex__', '__getinitargs__')):
+        return False
+    for name in ('__reduce__', '__reduce_ex__', '__getstate__', '__setstate__'):
+        method = getattr_static(kind, name, _MISSING)
+        if method is getattr_static(object, name, _MISSING):
+            continue
+        if type(method) is not FunctionType or not any(
+                method.__globals__ is vars(modules[owner.__module__])
+                and method.__code__.co_qualname == owner.__qualname__ + '.' + name for owner in owners):
+            return False
+    return True
+
+
+def _legacy_dateutil_record(value):
+    """The older TZif format pickles these records, including their individual slots."""
+    kind = type(value)
+    module = modules.get('dateutil.tz.tz')
+    if (type(module) is not ModuleType or kind is not vars(module).get('_ttinfo')
+            or getattr_static(kind, '__getattribute__') is not object.__getattribute__
+            or getattr_static(kind, '__new__') is not object.__new__
+            or getattr_static(kind, '__setattr__') is not object.__setattr__
+            or not _dateutil_stock_hooks(kind, (kind,))):
+        return None
+    slots = vars(kind).get('__slots__')
+    if type(slots) not in (list, tuple):
+        return None
+    result = []
+    for name in slots:
+        if type(name) is not str:
+            return None
+        field = vars(kind).get(name)
+        if type(field) is not MemberDescriptorType or field.__objclass__ is not kind or field.__name__ != name:
+            return None
+        try:
+            result.append(field.__get__(value))
+        except AttributeError:
+            pass  # The stock reduction writes None for an uninitialized slot.
+    return result
+
+
+def _dateutil_zone_parts(value):
+    """State of the installed dateutil parser, fixed-offset and TZif reductions."""
+    kind = type(value)
+    name = _dateutil_zone_kind(kind)
+    if name is None:
+        return None
+    if getattr_static(kind, '__getattribute__') is not tzinfo.__getattribute__:
+        return None
+    attrs = object.__getattribute__(value, '__dict__')
+    if type(attrs) is not dict or any(type(key) is not str or key.startswith('__') for key in attrs):
+        return None
+    # Custom reductions may produce objects absent from the instance fields.
+    # Leave replacements, including instance-level hooks, to the guarded path.
+    file_type = vars(modules['dateutil.tz']).get('tzfile') if name == 'tzfile' else None
+    owners = (kind, file_type) if file_type is not None and kind is not file_type else (kind,)
+    if not _dateutil_stock_hooks(kind, owners):
+        return None
+    if name == 'tzutc':
+        return (attrs,) if not attrs else None
+    if name == 'tzoffset':
+        if (attrs.keys() == {'_name', '_offset'} and type(attrs['_name']) in (type(None), str)
+                and type(attrs['_offset']) is timedelta):
+            # Older dateutil versions pickle the instance dictionary itself.
+            return (attrs,)
+    elif name == 'tzlocal':
+        return (attrs,)
+    elif name == 'tzfile':
+        if file_type.__module__ == 'dateutil.tz.tz':
+            # 2.9's actual __reduce_ex__ sends the whole instance dictionary,
+            # including for its bundled zoneinfo subclass. Check every entry.
+            return (attrs,) if type(attrs.get('_filename')) is str else None
+        # TZif readers reconstruct derived transition caches and abbreviations.
+        # Certify the fields the stock reducer actually emits, without invoking
+        # a timezone method or asking the reducer for a speculative second run.
+        fields = getattr_static(kind, '_UNPICKLE_ATTRS', None)
+        info = vars(modules[file_type.__module__]).get('_ttinfo')
+        entries = attrs.get('_ttinfo_list')
+        saved = ('_key', '_filename', '_trans_idx', '_trans_utc', '_isdst', '_tz_str')
+        if (type(fields) is not frozenset or any(type(key) is not str for key in fields)
+                or not attrs.keys() <= fields or not all(key in attrs for key in saved) or type(entries) is not list
+                or type(info) is not type or getattr_static(info, '__getattribute__') is not object.__getattribute__):
+            return None
+        offset, abbr = (getattr_static(info, field, None) for field in ('utcoff', 'tzname'))
+        if (type(offset) is MemberDescriptorType and offset.__objclass__ is info and offset.__name__ == 'utcoff'
+                and type(abbr) is MemberDescriptorType and abbr.__objclass__ is info and abbr.__name__ == 'tzname'
+                and all(type(entry) is info and type(offset.__get__(entry)) is timedelta
+                        and type(abbr.__get__(entry)) is str for entry in entries)):
+            # Only derived caches are rebuilt. Check all remaining source
+            # fields, including optional original offsets in dateutil 3.
+            derived = ('_ttinfo_list', '_fixed_offset', '_trans_local', '_tti_before', '_ttinfos', '_tz_after')
+            return tuple(item for key, item in attrs.items() if key not in derived)
+    return None
+
+
+def _standard_label_parts(value):
+    """References in exact standard scalar reductions, without invoking application hooks."""
+    kind = type(value)
+    if kind is Decimal or kind is date or kind is timedelta:
+        return ()
+    if kind is Fraction:
+        parts = value.numerator, value.denominator
+        return parts if all(id(type(x)) in _PLAIN_INTEGER_TYPES for x in parts) else None
+    if kind is UUID:
+        return () if type(value.int) is int and type(value.is_safe) is SafeUUID else None
+    if kind is datetime or kind is time:
+        return (value.tzinfo,)
+    if kind is timezone:
+        parts = timezone.__getinitargs__(value)
+        return parts if (type(parts[0]) is timedelta and (len(parts) == 1 or type(parts[1]) is str)) else None
+    if kind is ZoneInfo:
+        return () if type(value.key) is str else None
+    if issubclass(kind, tzinfo):
+        return _dateutil_zone_parts(value)
+    if kind.__module__ == 'dateutil.tz.tz':
+        return _legacy_dateutil_record(value)
+    pd = modules.get('pandas')
+    if pd is not None:
+        if kind in (pd.Timedelta, pd.Timestamp, pd.Interval, pd.Period):
+            attrs = getattr(value, '__dict__', None)
+            if attrs and any(name in attrs for name in ('__reduce__', '__reduce_ex__', '__getstate__')):
+                return None
+        if kind is pd.Timedelta:
+            return ()
+        if kind is pd.Timestamp:
+            return (value.tzinfo,)
+        if kind is pd.Interval:
+            return (value.left, value.right, value.closed)
+        if kind is pd.Period:
+            return (value.freq,)
+        # These Period frequencies serialize native count/calendar fields.
+        # Other offsets can carry a holiday calendar or application state.
+        if (type(kind) is type and kind.__module__ == 'pandas._libs.tslibs.offsets'
+                and vars(pd.offsets).get(kind.__name__) is kind):
+            if issubclass(kind, pd.offsets.Tick) or kind in (pd.offsets.Week, pd.offsets.MonthEnd,
+                                                            pd.offsets.QuarterEnd, pd.offsets.YearEnd):
+                return ()
+            if kind is pd.offsets.BusinessDay and type(value.offset) is timedelta:
+                return (value.offset,)
+    return None
+
+
+def _passive_label_references(label, eligible, known=()):
+    """Find ordinary shared state that may travel through the outer joblib memo."""
+    if type(label) in (str, bytes, np.str_, np.bytes_):
+        return {}
+    def policy(kind):
+        if id(kind) not in eligible:
+            native = _native_label_reducer(kind)
+            eligible[id(kind)] = native, native and _passive_target_class(kind)
+        return eligible[id(kind)]
+
+    kind = type(label)
+    native, passive = policy(kind)
+    if not native:
+        return None
+    parts = _standard_label_parts(label)
+    if parts is None:
+        if not passive:
+            return None
+        state = [object.__getstate__(label)]
+    else:
+        state = list(parts)
+    references = {}
+    while state:
+        item = state.pop()
+        key = id(item)
+        if key in references or key in known:
+            continue
+        kind = type(item)
+        if (_native_fold_atom(item) and kind not in (bytearray, memoryview, BufferArray)
+                and not _boxed_text_scalar(item)):
+            if isinstance(item, np.generic) and not policy(kind)[0]:
+                return None
+            continue
+        if kind is dict:
+            state.extend(dict.keys(item))
+            state.extend(dict.values(item))
+        elif kind is list or kind is tuple:
+            state.extend(item)
+        elif (kind is np.ndarray and item.dtype.kind in 'biufcmM' and item.dtype.metadata is None
+              and item.flags.owndata):
+            pass
+        else:
+            parts = _standard_label_parts(item) if policy(kind)[0] else None
+            if parts is None:
+                return None
+            state.extend(parts)
+        references[key] = item
+    return references
+
+
+class _FoldLabelReferences:
+    """Share passive target objects and check opaque aliases of a selected frozen classifier."""
+    def __init__(self, classes, native, target_labels):
+        self.labels = {}
+        self.state = {}
+        self.unresolved = {}
+        self.stored = {}
+        eligible = {}
+        # Passive objects observed in the target itself can share the enclosing
+        # joblib memo regardless of where a stock estimator holds those labels.
+        unknown = classes is not None and classes.uncertain
+        observed = ({key: (() if unknown else None, value) for key, value in target_labels.items()}
+                    if target_labels and (native or unknown) else {})
+        if classes is not None:
+            # Each occurrence belongs to a specific fitted array. Parameter
+            # replacements and their constructor templates may both travel.
+            positions = {}
+            for group, array in classes.arrays.items():
+                for index, label in enumerate(np.ndarray.view(array, np.ndarray)):
+                    if type(label) in (str, bytes, np.str_, np.bytes_) or _needs_outer_pickle(label):
+                        slots = positions.setdefault(id(label), [])
+                        slots.append((group, index))
+                        observed[id(label)] = slots, label
+        for key, (index, label) in observed.items():
+            references = _passive_label_references(label, eligible, self.state) if native else None
+            if references is not None or index is not None:
+                self.labels[key] = index, label, references is not None
+            if references:
+                self.state.update(references)
+
+    def reference(self, item):
+        label = item.value if type(item) is _StoredText else item
+        match = self.labels.get(id(label))
+        if match is not None:
+            index, original, native = match
+            if native:
+                return _stored_value(original, self.stored)
+            if index is not None and not _native_fold_atom(original):
+                self.unresolved[id(item)] = index, item
+        return self.state.get(id(item), _MISSING)
+
+
+class _WorkerFoldArgument:
+    def __init__(self, original, worker_value, portable, *, native_buffers=False, frozen_classes=None,
+                 native_labels=False, target_labels=None, set_backend=None, prepare_buffer=None):
+        self.original = original
+        self.worker_value = worker_value
+        self.portable = portable
+        self.native_buffers = native_buffers
+        self.frozen_classes = (_FoldClassSources({(): frozen_classes}, False, ()) if isinstance(frozen_classes, np.ndarray)
+                               else frozen_classes)
+        self.native_labels = native_labels
+        self.target_labels = target_labels
+        self.set_backend = set_backend
+        self.prepare_buffer = prepare_buffer
+
+    def __reduce_ex__(self, protocol):
+        return self._worker_reduction(protocol)
+
+    def _worker_reduction(self, protocol, share_text=False):
+        if self.portable:
+            try:
+                buffers = [] if self.native_buffers else None
+                frozen = None
+                if self.frozen_classes is not None or self.native_labels and self.target_labels:
+                    frozen = _FoldLabelReferences(self.frozen_classes, self.native_labels, self.target_labels)
+                    data = _portable_fold_pickle(self.worker_value, protocol, buffers, frozen, False, share_text)
+                elif self.set_backend is not None and _fold_serializer(self.set_backend, dispatch=True)[0] == 'native':
+                    data = _portable_fold_pickle(self.worker_value, protocol, buffers, None, True, share_text)
+                else:
+                    data = _portable_fold_pickle(self.worker_value, protocol, buffers, None, False, share_text,
+                                                 self.prepare_buffer)
+            except _OpaqueFoldText as error:
+                # A backend which ultimately executes locally never needs
+                # this conversion. On a real transfer send only the refusal
+                # and surface it outside sklearn's per-fit scoring policy.
+                return type(error), error.args
+            if frozen is not None and frozen.unresolved:
+                from ._process_frozen import standard_layout
+                paths = {path: len(array) for path, array in self.frozen_classes.arrays.items()}
+                trusted = (self.native_labels and not self.frozen_classes.uncertain
+                           and standard_layout(self.frozen_classes.kinds))
+                projected = self.frozen_classes.replacement
+                if not self.native_labels and any(key[:1] == ('selected',) for key in paths):
+                    projected = None
+                layout = paths, trusted, projected
+                return _restore_fold_buffers, (data, tuple(buffers), layout)
+            if self.prepare_buffer is not None:
+                return _restore_fold_buffers, (data, tuple(buffers), None, True)
+            return (_restore_fold_buffers, (data, tuple(buffers))) if buffers else (loads, (data,))
+        return _as_is, (self.worker_value,)
+
+
+def _run_process_fold(payload):
+    if type(payload) is _OpaqueFoldText:
+        raise payload
+    if type(payload) is _WorkerFoldArgument:  # Joblib selected an in-process fallback.
+        payload = payload.original
+    function, X, y, args = payload
+    return function(X, y, *args)
+
+
+def _fold_layout_view(storage, shape, strides, offset, width):
+    view = np.ndarray(shape, dtype=f'V{width}', buffer=storage, offset=offset, strides=strides)
+    if type(storage) is np.memmap:
+        # Attach the file and mode of the buffer that owns these worker bytes.
+        view = view.view(np.memmap)
+        view.__array_finalize__(storage)
+    return view
+
+
+def _fill_fold_layout(storage, values, strides, offset):
+    view = _fold_layout_view(storage, values.shape, strides, offset, values.itemsize)
+    view[...] = values
+    return storage
+
+
+def _restore_strided_fold_buffer(packet, shape, strides, offset, span, width, packed, writable):
+    if packed:
+        # Only the logical elements crossed the queue. NumPy zero-initializes
+        # gaps without reading unrelated data from the caller's backing array.
+        storage = _fill_fold_layout(np.zeros(span, dtype=np.uint8), packet, strides, offset)
+        if not packet.flags.writeable:
+            storage.setflags(write=False)
+    else:
+        storage = packet
+    view = _fold_layout_view(storage, shape, strides, offset, width)
+    if not writable:
+        view.setflags(write=False)
+    return view
+
+
+class _StridedFoldBuffer:
+    def __init__(self, array):
+        # Reduction order can change when NumPy packs a strided calibration
+        # table in C order. Keep positive, negative and broadcast strides.
+        self.shape, self.strides = array.shape, array.strides
+        self.width, self.writable = array.itemsize, array.flags.writeable
+        distances = [(size - 1) * stride for size, stride in zip(array.shape, array.strides)]
+        self.offset = -sum(min(0, step) for step in distances)
+        self.span = self.offset + sum(max(0, step) for step in distances) + self.width
+        root = _backing_memmap(array)
+        if (type(root) is np.memmap and _map_mode_text(root.mode) in ('r', 'r+', 'w+')
+                and (root.flags.c_contiguous or root.flags.f_contiguous)
+                and not root.dtype.hasobject):
+            # Joblib reopens the existing file. Even a widely spaced slice
+            # can retain its strides without transferring or allocating gaps.
+            backing = root.ravel(order='K').view(np.uint8)
+            start = array.ctypes.data - backing.ctypes.data - self.offset
+            if 0 <= start <= backing.size - self.span:
+                self.packet = backing[start:start + self.span]
+                self.packed = False
+                return
+        distinct = tuple(slice(0, 1) if stride == 0 else slice(None) for stride in array.strides)
+        values = array[distinct].view(f'V{self.width}')
+        # Share one staged buffer when the gaps cost at most the size of the
+        # values. For widely separated slices, send only the selected elements.
+        self.packed = self.span > 2 * values.nbytes
+        if self.packed:
+            self.packet = np.array(values, order='C', copy=True)
+        else:
+            self.packet = _fill_fold_layout(np.zeros(self.span, dtype=np.uint8), values,
+                                            self.strides, self.offset)
+
+    def __reduce__(self):
+        return (_restore_strided_fold_buffer, (self.packet, self.shape, self.strides, self.offset,
+                                               self.span, self.width, self.packed, self.writable))
+
+
+def process_fold_calls(function, X, y, fold_args):
+    """Yield delayed calls to `function(X, y, *args)` for sklearn's loky Parallel.
+
+    Each item of `fold_args` supplies one call's positional arguments. Supply
+    indexable training data, keep them fixed until Parallel finishes, and
+    perform row selection inside the function. The function, data and arguments
+    travel in a single pickle graph per task, including boxed NumPy text and
+    privately edited numerical mappings in estimator state. Repeated references
+    to the same object share its pickle memo. Distinct NumPy views can acquire
+    separate storage in another process. Plain numeric and fixed-width text
+    buffers use joblib's native transport after any necessary mapping snapshot.
+    Strided numeric and fixed-width text arrays keep their iteration layout.
+    In-memory object arrays retain their strides when their elements fit a
+    typed storage layout. Other object views use NumPy's compact iteration order.
+    Variable-width NumPy strings use compact typed storage in physical axis
+    order, retaining reversed and broadcast axes.
+    For a widely spaced view backed by ordinary memory or a private mapping,
+    each worker needs enough address space for the span between its elements.
+    Use a serial call if that span is too large to reconstruct.
+    Stock NumPy masked arrays, masked records, matrices and record arrays
+    retain their values and instance state, with mapping fields local to the worker.
+
+    This prepares caller-to-worker arguments. Results use the executor's
+    normal return transport. Custom objects retain their own pickle behavior.
+    Mapped object pointers require owning arrays. Use ordinary text labels
+    or a serial call when a NumPy text subclass cannot be reconstructed.
+    Use a serial call for data that must share live state with the caller.
+    """
+    from sklearn.utils.parallel import delayed
+
+    # Reuse each snapshot or untyped view throughout the stage, so joblib can
+    # memmap a large input once across all its fits.
+    snapshots = {}
+
+    def prepare_buffer(array, *, plain_view=False):
+        key = id(array)
+        if key in snapshots:
+            return snapshots[key][1]
+        if plain_view:
+            base = array.base
+            if (type(base) in (np.ndarray, np.memmap) and array.dtype is base.dtype
+                    and array.shape == base.shape and array.strides == base.strides
+                    and array.ctypes.data == base.ctypes.data):
+                return base
+            prepared = np.asarray(array)
+        elif not array.flags.c_contiguous and not array.flags.f_contiguous:
+            prepared = _StridedFoldBuffer(array)
+        else:
+            # Keep scientific metadata in the argument pickle so its references
+            # share that memo. A raw view also prevents opposite-endian buffers
+            # from being byteswapped by NumPy when they cross the joblib queue.
+            transport = array
+            if not array.dtype.isnative or array.dtype.metadata is not None or array.dtype.fields is not None:
+                transport = array.view(np.dtype(f'V{array.itemsize}'))
+            prepared = _parallel_search_input(transport, _UNVERIFIED_EXECUTOR)
+        if prepared is not array:
+            snapshots[key] = array, prepared
+        return prepared
+
+    for args in fold_args:
+        call = function, X, y, tuple(args)
+        payload = _WorkerFoldArgument(call, call, True, native_buffers=True, prepare_buffer=prepare_buffer)
+        yield delayed(_run_process_fold)(payload)
+
+
+def _call_with_fold_arguments(function, estimator, X, y, *args, **kwargs):
+    # A process-capable backend can execute the original task inline. That
+    # call sees the original pandas objects and scalar types, as does refit.
+    def local(value):
+        if type(value) is _OpaqueFoldText:
+            raise value
+        if type(value) is _RestoredFoldTarget:
+            return value.value
+        return value.original if type(value) is _WorkerFoldArgument else value
+
+    if type(y) is _RestoredFoldTarget:
+        from ._process_frozen import checked_fold
+        function = checked_fold(function, y.labels, y.layout, estimator, kwargs.get('parameters'))
+    X, y = local(X), local(y)
+    for key in ('fit_params', 'score_params'):
+        params = kwargs.get(key)
+        if type(params) is dict and any(type(v) in (_WorkerFoldArgument, _OpaqueFoldText, _RestoredFoldTarget)
+                                        for v in params.values()):
+            kwargs[key] = {k: local(v) for k, v in params.items()}
+    return function(estimator, X, y, *args, **kwargs)
+
+
+def _frozen_fold_classes(estimator, parameters=None):
+    """Record candidate class arrays only when sklearn's frozen wrapper is in use."""
+    frozen = getattr(modules.get('sklearn.frozen'), 'FrozenEstimator', None)
+    pipeline = getattr(modules.get('sklearn.pipeline'), 'Pipeline', MetaEstimatorMixin)
+    if frozen is None or not issubclass(type(estimator), (frozen, MetaEstimatorMixin, pipeline)):
+        return None
+    from ._process_frozen import class_sources
+    return class_sources(estimator, parameters)
 
 
 def _explicit_folds(cv):
@@ -1890,6 +3137,8 @@ def _custom_search_reducer(backend, cls, *, native_fallback=False):
         # surrounding context as proof of which backend will submit a job.
         configured = backend
         if configured is None:
+            if not safe_backend_lookup():
+                return True  # An opaque executor cannot certify its worker reducer here.
             active = getattr(_joblib_parallel, 'get_active_backend', None)
             configured = active()[0] if callable(active) else None
         options = getattr_static(configured, 'backend_kwargs', None)
@@ -3255,6 +4504,7 @@ class _WorkerPickleState:
         self.bindings = []
         self.graph = None
         self.array_policy = None
+        self.share_text = False
         self.raw_captures = None
         self.applied_raw = None
         self.conflicting_captures = False
@@ -3485,7 +4735,7 @@ class _WorkerPickleStream(Pickler):
         callback = self._dwd_checked_id
         # The native persistent-ID lookup can itself inspect reducer_override.
         # Only the C pickler's next lookup selects the worker reducer.
-        self._dwd_lookup_reducer = self._dwd_state.replacements is not None
+        self._dwd_lookup_reducer = self._dwd_state.replacements is not None or self._dwd_state.share_text
         return callback
 
     def dump(self, value):
@@ -3520,7 +4770,7 @@ class _WorkerPickleStream(Pickler):
             # Newer C picklers select this hook at dump entry, before reducer_override.
             self._dwd_lookup_id = True
         self._dwd_primary_active = True
-        self._dwd_lookup_reducer = _LIVE_PERSISTENT_ID and state.replacements is not None
+        self._dwd_lookup_reducer = _LIVE_PERSISTENT_ID and (state.replacements is not None or state.share_text)
         try:
             result = super().dump(value)
             if _LIVE_PERSISTENT_ID and _PERSISTENT_ID.__get__(self, type(self)) is not self._dwd_installed_id:
@@ -3640,10 +4890,40 @@ def _worker_pickler_type(base, *, loky):
     class BatchPickler(base, _WorkerPickleStream):
         def _dwd_reduce_worker_object(self, native, value):
             state = self._dwd_state
-            search = value is state.search
+            search = value is state.search and state.replacements is not None
             arrays = state.array_policy
             bindings = arrays.bindings if arrays is not None else None
             selector = bindings and id(value) in bindings.selector_carriers
+            if state.share_text and not selector:
+                kind = type(value)
+                text = _boxed_text_scalar(value)
+                object_array = kind is np.ndarray and value.dtype.hasobject
+                if text or object_array or kind is _WorkerFoldArgument or kind is _StoredText:
+                    reduced = NotImplemented if native is _MISSING else native(value)
+                    if reduced is not NotImplemented:
+                        return reduced
+                    registered = _registered_reducer(self, kind, _MISSING)
+                    if object_array and _plain_object_array_reducer(registered):
+                        # Joblib ordinarily nests a pickle of each object
+                        # array. Its elements must use the same batch memo
+                        # and scalar reducers as estimator and scorer state.
+                        _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                        return np.ndarray.__reduce_ex__(value, state.protocol)
+                    if registered is not _MISSING:
+                        return registered(value)
+                    if kind is _WorkerFoldArgument:
+                        # Multiprocessing uses stdlib pickle for the batch.
+                        # Its feature stream can still use cloudpickle for
+                        # local classes and for state shared across labels.
+                        return value._worker_reduction(state.protocol, 'base' if state.multiprocessing_text else True)
+                    if kind is _StoredText and _supports_numpy_text_class(type(value.value)):
+                        # Fitted class arrays use this proxy in independent
+                        # pickle streams. Here its scalar has a lossless
+                        # reducer and can share the enclosing batch memo.
+                        return _as_is, (value.value,)
+                    if text and _supports_numpy_text_class(kind):
+                        return _reduce_text_scalar(value)
+                    return _instance_reduction(value, state.protocol)
             if not search:
                 if arrays is None or (not selector and type(value) is not np.ndarray and type(value) is not np.memmap
                                       and type(value) is not _FoldNdarrayPayload):
@@ -3841,6 +5121,13 @@ class _SubmissionPool:
     def adapt(self, batch, outgoing):
         with _SUBMISSION_LOCK:
             worker = self.batches.get(id(batch))
+            if worker is None and type(batch) is BatchedCalls:
+                # A dispatcher may rebuild the call containers and reorder
+                # keyword keys. Match calls in submission order by callable
+                # and argument identity. Mapped folds require the original batch.
+                for current in self.batches.values():
+                    if current.allow_rebatch and _same_fold_arguments(current.batch, batch):
+                        return _WorkerSearchBatch(outgoing, current.backend, current.search, None)
             if worker is not None and worker.batch is batch:
                 worker.forwarded = True
                 if outgoing is batch:
@@ -3866,7 +5153,35 @@ class _SubmissionPool:
         return self.pool.apply_async(self.adapt(batch, func), *args, **kwargs)
 
 
-def _dispatch_native_batch(parallel, dispatch, worker):
+def _same_fold_arguments(original, submitted):
+    expected = vars(original).get('items')
+    actual = vars(submitted).get('items')
+    return (type(expected) is list and type(actual) is list and bool(expected) and len(expected) == len(actual)
+            and all(_same_fold_call(a, b) for a, b in zip(actual, expected)))
+
+
+def _same_fold_call(actual, expected):
+    if (type(actual) is not tuple or type(expected) is not tuple or len(actual) != 3 or len(expected) != 3
+            or actual[0] is not expected[0]):
+        return False
+    _, args, kwargs = actual
+    _, original_args, original_kwargs = expected
+    if (type(args) is not tuple or type(original_args) is not tuple or len(args) != len(original_args)
+            or any(a is not b for a, b in zip(args, original_args))):
+        return False
+    if type(kwargs) is not dict or type(original_kwargs) is not dict or len(kwargs) != len(original_kwargs):
+        return False
+    # Build a private index of exact strings. Looking up a name in a
+    # caller dictionary could run a str subclass's equality or hash hook.
+    names = {}
+    for key, value in original_kwargs.items():
+        if type(key) is not str:
+            return False
+        names[key] = value
+    return all(type(key) is str and key in names and names[key] is value for key, value in kwargs.items())
+
+
+def _dispatch_native_batch(parallel, dispatch, worker, *, required=True):
     # A custom submitter sees the real BatchedCalls. Its configured pickler
     # then reduces that same object inside the worker-state adapter, even if
     # the reducer copies the list of jobs or overrides the batch's methods.
@@ -3874,14 +5189,20 @@ def _dispatch_native_batch(parallel, dispatch, worker):
     state = vars(worker.backend)
     key = id(worker.batch)
     worker.forwarded = False
+    worker.allow_rebatch = not required
     with _SUBMISSION_LOCK:
         pool = state[attr]
         if type(pool) is not _SubmissionPool:
             pool = state[attr] = _SubmissionPool(pool)
-        pool.batches[key] = worker
+        existing = pool.batches.get(key)
+        if existing is None:
+            pool.batches[key] = worker
+    if existing is not None:
+        # A mapped-fold adapter already owns this physical submission.
+        return dispatch(worker.batch)
     try:
         result = dispatch(worker.batch)
-        if not worker.forwarded and not parallel._aborting:
+        if required and not worker.forwarded and not parallel._aborting:
             raise RuntimeError('The custom backend did not forward the batch to its joblib pool. '
                                'Build the folds and scorer with owning index arrays.')
         return result
@@ -3896,6 +5217,81 @@ _UNVERIFIED_WORKER_RESULTS = ('Cannot verify every worker result passed through 
                               'Use owning fold and scorer arrays or fit with n_jobs=1.')
 _PreparedResult = namedtuple('_PreparedResult', 'token index value')
 _PreparedItems = namedtuple('_PreparedItems', 'token items')
+
+
+class _LocalFoldCall:
+    """Remember the actual result of a fold executed in this address space."""
+
+    __slots__ = ('function', 'results', 'index', 'arguments')
+
+    def __init__(self, function, results):
+        self.function = function
+        self.results = results
+        self.index = len(results)
+        self.arguments = None
+        results.append(_MISSING)
+
+    def __call__(self, *args, **kwargs):
+        expected = self.arguments
+        if (expected is None or len(args) != len(expected[0]) or len(kwargs) != len(expected[1])
+                or any(left is not right for left, right in zip(args, expected[0]))
+                or any(kwargs.get(key, _MISSING) is not value for key, value in expected[1].items())):
+            raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+        result = self.function(*args, **kwargs)
+        self.results[self.index] = result
+        return result
+
+    def __reduce__(self):
+        # Transport the original fold. Only a local invocation may record its
+        # result in the parent. Worker verification belongs to the real batch.
+        return _as_is, (self.function,)
+
+
+def _observe_inline_folds(parallel, tasks, expected, results):
+    # Leave every submitted packet on sklearn's ordinary delayed-call path.
+    # Joblib selects its sequential iterator only after resolving the actual
+    # width. Instrument the calls in that iterator, never a backend submission.
+    method = '_get_sequential_output'
+    sequential = getattr_static(parallel, method, None)
+    if not joblib_definition(sequential, _joblib_parallel, 'Parallel._get_sequential_output'):
+        return parallel(tasks)
+
+    def observe(iterable):
+        def local_tasks():
+            for index, (function, args, kwargs) in enumerate(iterable):
+                if index >= len(expected) or expected[index] is None or expected[index][0] is not function:
+                    raise ValueError(_UNVERIFIED_WORKER_RESULTS)
+                call = _LocalFoldCall(function, results)
+                call.arguments = expected[index][1:]
+                expected[index] = None
+                yield call, args, kwargs
+
+        return sequential(parallel, local_tasks())
+
+    state = vars(parallel)
+    if method in state:
+        return parallel(tasks)
+    state[method] = observe
+    try:
+        return parallel(tasks)
+    finally:
+        if state.get(method) is observe:
+            del state[method]
+
+
+class _SharedMemoryFold:
+    """Keep the complete fold, including any mapped object slots, in this process."""
+
+    __slots__ = ('function', 'args', 'kwargs')
+
+    def __init__(self, function):
+        self.function = function
+
+    def __call__(self):
+        return self.function(*self.args, **self.kwargs)
+
+    def __reduce__(self):
+        raise _FileBackedObjectError()
 
 
 class _PreparedBatch:
@@ -3914,6 +5310,50 @@ class _PreparedBatch:
             # Multiprocessing returns a traceback object when a job raises.
             return results
         return [_PreparedResult(self.token, i, value) for i, value in enumerate(results)]
+
+
+class _BatchTextReducers(dict):
+    """Use the configured table first, including for NumPy text subclasses."""
+
+    def __missing__(self, kind):
+        if issubclass(kind, (np.str_, np.bytes_)) and _supports_numpy_text_class(kind):
+            return _reduce_text_scalar
+        raise KeyError(kind)
+
+
+def _plain_object_array_reducer(reducer):
+    module = modules.get('joblib._memmapping_reducer')
+    return (type(module) is ModuleType and type(reducer) is vars(module).get('ArrayMemmapForwardReducer')
+            and joblib_definition(getattr_static(type(reducer), '__call__'), module,
+                                  'ArrayMemmapForwardReducer.__call__')
+            and vars(module).get('dumps') is dumps and vars(module).get('loads') is loads
+            and np.ndarray not in registered_reducers)
+
+
+def _stock_text_batch(base, pickler, batch, stream, protocol):
+    dump = pickler.dump
+    table = _pickler_dispatch_table(pickler)
+    if type(table) is not dict or not _stock_builtin_fold_stream(base, pickler, dump):
+        dump(batch)
+        return loads, (stream.getvalue(),)
+    # Only this initialized pickler uses the local table. Its configured
+    # reducer_override retains normal precedence. Numeric arrays continue
+    # through the joblib reducer and temporary-file manager from this queue.
+    table = _BatchTextReducers(table)
+    array_reducer = table.get(np.ndarray)
+    if _plain_object_array_reducer(array_reducer):
+        def array(value):
+            if value.dtype.hasobject and _plain_object_array_reducer(array_reducer):
+                _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                return np.ndarray.__reduce_ex__(value, protocol)
+            return array_reducer(value)
+        table[np.ndarray] = array
+    table.setdefault(_WorkerFoldArgument, lambda value: value._worker_reduction(protocol, True))
+    table.setdefault(_StoredText, lambda item: (_as_is, (item.value,)) if _supports_numpy_text_class(type(item.value))
+                     else item.__reduce_ex__(protocol))
+    base._set_dispatch_table(pickler, table)
+    dump(batch)
+    return loads, (stream.getvalue(),)
 
 
 class _WorkerSearchBatch:
@@ -3949,7 +5389,7 @@ class _WorkerSearchBatch:
             items = _ExternalSerialization(self, protocol)
             return _PreparedItems, (self.result_token, items)
         if (not self.fold_arrays and self.replacements is None and self.deferred_replacements is None
-                and not _native_fold_serializer(self.backend)):
+                and _fold_serializer(self.backend, dispatch=True)[0] not in ('native', 'forward')):
             # The active loky pickler can change after split preparation.
             reduction = _as_is, (self.batch,)
         else:
@@ -4094,7 +5534,16 @@ class _WorkerSearchBatch:
                           or self.fold_arrays and isinstance(self.backend, LokyBackend))
         separate_values = separate_bytes or self.data is not None
         native_state = self.replacements is None
-        adapted = separate_values or not native_state or self.deferred_replacements is not None or check_late_inputs
+        share_text = (not forking and not check_late_inputs
+                      and _fold_serializer(self.backend, dispatch=True)[0] in ('native', 'forward'))
+        adapted = (separate_values or not native_state or self.deferred_replacements is not None
+                   or check_late_inputs or share_text)
+        if (share_text and isinstance(self.backend, LokyBackend) and self.data is None and not self.fold_arrays
+                and native_state and self.deferred_replacements is None
+                and not _PICKLER_EXACT_DICT_LOOKUP
+                and _stock_builtin_fold_stream(base, None, getattr_static(base, 'dump'))):
+            pickler = base(stream, reducers=reducers, protocol=protocol)
+            return _stock_text_batch(base, pickler, self.batch, stream, protocol)
         cls = (_worker_pickler_type(base, loky=not forking and not isinstance(self.backend, MultiprocessingBackend))
                if adapted else base)
         pickler = cls(stream, protocol) if forking else cls(stream, reducers=reducers, protocol=protocol)
@@ -4117,6 +5566,9 @@ class _WorkerSearchBatch:
             state_type = _PayloadPickleState if separate_values else _WorkerPickleState
             state = state_type(self, pickler, stream, protocol)
             state.array_policy = array_policy
+            state.share_text = share_text
+            if share_text:
+                state.multiprocessing_text = isinstance(self.backend, MultiprocessingBackend)
             if separate_values:
                 state.external = self.data or {}
                 state.separate_bytes = separate_bytes
@@ -4134,6 +5586,10 @@ class _WorkerSearchBatch:
                             raise _LateMappedInput from None
                         if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
                             raise _LateMappedInput
+                        if _boxed_text_target(value, None):
+                            raise _LateMappedInput
+                    elif _boxed_text_scalar(value):
+                        raise _LateMappedInput
                     return local_id(value)
 
                 pickler._dwd_local_id = checked_id
@@ -4547,23 +6003,36 @@ def _intercept_batches(parallel, protocol, handle):
         return handle(kwargs[batch_name], forward)
 
     setattr(parallel, name, dispatch)
+    return native
 
 
-def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False):
+def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False, local_objects=False, thread_templates=()):
     # Joblib can recompute its worker count after the splitter finishes.
     # Its serial loop never submits a batch; leave those actual inputs alone.
     saved = vars(parallel).get(protocol[0], _MISSING)
     protected = []
     count = 0
+    thread_guard = None
 
     def dispatch(batch, forward):
-        nonlocal count
+        nonlocal count, thread_guard
         if shared:
             raise ValueError('Shared fold snapshots require a serial executor throughout candidate evaluation.')
         backend = parallel._backend
-        if getattr(backend, 'supports_sharedmem', False):
+        if _shared_search_transport(backend):
+            if ('sklearn.frozen' in modules
+                    and type(backend) is _joblib_backend_type('ThreadingBackend') and type(batch) is BatchedCalls):
+                if thread_guard is None:
+                    from ._threaded_pipeline import FrozenFoldLocks
+                    context = getattr(modules.get('sklearn.callback'), 'CallbackContext', None)
+                    callbacks = (context is not None and _callback_event_fields(context)
+                                 == ('_skl_callbacks', '_parent_callback_ctx'))
+                    thread_guard = FrozenFoldLocks(callbacks, thread_templates)
+                thread_guard.protect(batch)
             count += len(batch)
             return forward(batch)
+        if local_objects:
+            raise _FileBackedObjectError()
         if type(batch) is not BatchedCalls or not _joblib_fold_protocol_available(backend):
             raise ValueError(_LATE_PROCESS_INPUTS)
         policy, _ = _fold_serializer(backend, dispatch=True)
@@ -4586,7 +6055,7 @@ def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False):
 
 
 def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer_frame=False,
-                        dynamic_jobs=False, has_callbacks=False, shared=None):
+                        dynamic_jobs=False, has_callbacks=False, shared=None, defer_numpy=False):
     # BaseSearchCV calls _run_search with an evaluator accepting a cv override.
     # Keep both constructor parameters on the real search at every callback.
     input_cv = _MISSING
@@ -4601,6 +6070,21 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
     protected_batches = []
     bind_originals = False
     created_executor = _MISSING
+    pd = modules.get('pandas')
+    pandas_features = _pandas_search_argument(X, pd)
+    feature_container = _fold_input_candidate(X)
+    fold_arguments = {id(value): value for value in (y, *fit_params.values()) if _fold_input_candidate(value)}
+    pandas_inputs = {id(value): value for value in fold_arguments.values()
+                     if _pandas_search_argument(value, pd)}
+
+    def check_argument_objects():
+        for value in pandas_inputs.values():
+            _prepare_pandas_argument(value, pd, _UNVERIFIED_EXECUTOR, check_only=True)
+        for value in fold_arguments.values():
+            _composite_transport_required(value, pd)
+
+    def needs_argument_adapter(value):
+        return _composite_transport_required(value, pd)
 
     def fold_replacements(splits):
         cv = search.cv
@@ -4719,8 +6203,8 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
         # setup. Check the live protocol before reading or adapting its tasks.
         backend = getattr_static(parallel, '_backend', None)
         dispatch_protocol = _joblib_dispatch_protocol(type(parallel))
-        known_executor = (dispatch_protocol is not None and hasattr(parallel, 'n_jobs')
-                          and callable(getattr(backend, 'effective_n_jobs', None)))
+        known_executor = (backend is not None and dispatch_protocol is not None
+                          and getattr_static(parallel, 'n_jobs', _MISSING) is not _MISSING)
         if shared is not None:
             context = options[-1] if native_code.co_argcount == 4 else _MISSING
             root = getattr_static(search, '_callback_fit_ctx', _MISSING)
@@ -4736,11 +6220,11 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                 shared.info['reason'] = 'unrecognized_executor'
             elif fold_code is None or not shared.match_dispatch(fit_code, bindings):
                 shared.info['reason'] = 'unrecognized_fold_task'
+            elif type(backend) is not _joblib_backend_type('SequentialBackend'):
+                # Stock one-worker pools enter their SequentialBackend fallback.
+                # A configured count cannot certify a future submission.
+                shared.info['reason'] = 'search_options'
             else:
-                if backend.effective_n_jobs(parallel.n_jobs) != 1:
-                    raise ValueError('Shared fold snapshots require a serial executor. Use an ordinary search '
-                                     'or configure the backend to run this search with one effective job.')
-
                 def delay_fold(function):
                     # Inspect the concrete clone, inputs and callback context
                     # when sklearn's configured callable actually executes.
@@ -4757,6 +6241,24 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
         process = _uses_worker_processes(parallel) if known_executor else None
         if shared_memory:
             process = False
+        mapped_inputs = {}
+        local_objects = False
+        if (known_executor and defer_numpy and fold_code is not None
+                and getattr_static(backend, 'supports_sharedmem', False) is not True):
+            # A custom process-capable backend can still execute entirely in
+            # the caller. Only an actual submission needs to reject object maps.
+            try:
+                for value in (X, y, *fit_params.values()):
+                    _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
+                check_argument_objects()
+                if pandas_features:
+                    _parallel_search_features(X, _UNVERIFIED_EXECUTOR, check_only=True)
+                elif feature_container:
+                    _composite_transport_required(X, pd)
+                _reject_mapped_fold_contents(input_cv, _UNVERIFIED_EXECUTOR)
+            except _FileBackedObjectError:
+                local_objects = True
+                process = False
         if process:
             # Setup, backend selection or an executor factory can schedule
             # processes after the validated fit began with serial inputs.
@@ -4764,8 +6266,20 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
             for value in inputs:
                 _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
                 if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
-                    raise ValueError('The selected worker processes need owning NumPy features, targets '
-                                     'and fit parameters. Supply those arrays or use a shared-memory backend.')
+                    if not defer_numpy or fold_code is None:
+                        raise ValueError('The selected worker processes need owning NumPy features, targets '
+                                         'and fit parameters. Supply those arrays or use a shared-memory backend.')
+                    mapped_inputs[id(value)] = value
+            if fold_code is not None:
+                # Only worker arguments use a detached pandas representation.
+                # A splitter may edit the buffers before the first fold job.
+                mapped_inputs.update(fold_arguments)
+            elif (any(_prepare_pandas_argument(value, pd, _UNVERIFIED_EXECUTOR) is not value
+                      for value in pandas_inputs.values())
+                  or pandas_features and _parallel_search_features(X, _UNVERIFIED_EXECUTOR) is not X
+                  or any(needs_argument_adapter(value) for value in fold_arguments.values())
+                  or feature_container and _composite_transport_required(X, pd)):
+                raise ValueError('Use owning inputs and portable feature and target values with this fold executor.')
         if process is None or process and not _joblib_fold_protocol_available(backend):
             # Native evaluation needs no worker adapter when the original
             # inputs and the actual splits are already safe for processes.
@@ -4788,43 +6302,152 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                     _check_unadapted_folds(splitter, _UNVERIFIED_EXECUTOR, search, backend=backend)
                 if rows is not None:
                     _check_unadapted_folds(rows, _UNVERIFIED_EXECUTOR, search)
-                if defer_frame and _parallel_search_features(X, _UNVERIFIED_EXECUTOR) is not X:
+                if pandas_features and _parallel_search_features(X, _UNVERIFIED_EXECUTOR) is not X:
+                    raise ValueError(guidance)
+                if feature_container and _composite_transport_required(X, pd):
                     raise ValueError(guidance)
                 for value in (X, y, *fit_params.values()):
                     _reject_mapped_objects(value, _UNVERIFIED_EXECUTOR)
                     if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
                         raise ValueError(guidance)
+                if any(_prepare_pandas_argument(value, pd, _UNVERIFIED_EXECUTOR) is not value
+                       for value in pandas_inputs.values()):
+                    raise ValueError(guidance)
+                if any(needs_argument_adapter(value) for value in fold_arguments.values()):
+                    raise ValueError(guidance)
 
             check_originals()
             evaluate_candidates = FunctionType(native_code, namespace, closure=cells)
             return evaluate_candidates(candidate_params, _SelectedSplits(checked, check_state=check_originals),
                                        *options)
         prepared = _MISSING
+        worker_features = process and feature_container
+        bound_text_classes = {}
         check_rows = False
         task_token = object()
+        local_calls, local_results = [], []
         unverifiable = ('Cannot verify how this search binds the worker features or fold indices. '
                         'Use owning inputs and a standard splitter, or a shared-memory backend.')
 
-        def checked_tasks(tasks):
+        def needs_worker_transport(value, target_labels=None):
+            # A custom submitter can scatter X/y by identity and can register
+            # a reducer for captures of that same array in scorer state.
+            if type(backend) not in (LokyBackend, MultiprocessingBackend) and _backend_scatter_array(value):
+                return False
+            return _composite_transport_required(value, pd, text_classes=bound_text_classes, target_labels=target_labels)
+
+        def prepare_features(features):
             nonlocal prepared
+            # sklearn can normalize a sparse matrix or array provider before
+            # splitting. Bind only its actual native evaluator argument.
+            if features is not X and not any(cell.cell_contents is features for cell in fit_cells.values()):
+                raise ValueError(unverifiable)
+            if prepared is _MISSING:
+                prepared = (_parallel_search_features(features, parallel, process=process) if pandas_features else features)
+                adapt_storage = worker_features and needs_worker_transport(prepared)
+                if worker_features and (adapt_storage or prepared is not features):
+                    local = (_parallel_search_features(features, parallel, process=False)
+                             if defer_frame and prepared is not features else features)
+                    set_backend = None
+                    if type(backend) is LokyBackend and (type(prepared) is list or type(prepared) is tuple):
+                        first = type(next(iter(prepared), None))
+                        if first is set or first is frozenset:
+                            set_backend = backend
+                    prepared = _WorkerFoldArgument(local, prepared, adapt_storage, native_buffers=True,
+                                                   set_backend=set_backend)
+            return prepared
+
+        def checked_tasks(tasks):
+            # The public splitter can update its inputs before submission.
+            snapshots = {key: _snapshot_search_input(value) for key, value in mapped_inputs.items()
+                         if key not in fold_arguments}
+            inspected = {}
+            def prepare(value, *, target=False):
+                key = id(value)
+                if key in inspected or key in snapshots:
+                    return
+                inspected[key] = value
+                # sklearn can normalize an array provider before binding the
+                # fold's target or routed metadata. Inspect the bound value
+                # without another conversion or a lookup in the provider.
+                if not _fold_input_candidate(value):
+                    if _needs_process_snapshot(value, _UNVERIFIED_EXECUTOR):
+                        snapshots[key] = _WorkerFoldArgument(value, _snapshot_search_input(value), False)
+                    return
+                worker_value = (_prepare_pandas_argument(value, pd, _UNVERIFIED_EXECUTOR)
+                                if _pandas_search_argument(value, pd) else value)
+                labels = {} if target else None
+                portable = needs_worker_transport(worker_value, labels)
+                if portable or worker_value is not value:
+                    snapshots[key] = _WorkerFoldArgument(value, worker_value, portable, native_buffers=True,
+                                                        target_labels=labels)
+
             for item in tasks:
+                if local_objects:
+                    if (type(item) is not tuple or len(item) != 2 or item[0] is not task_token
+                            or type(item[1]) is not tuple or len(item[1]) != 3
+                            or type(item[1][1]) is not tuple or item[1][1]
+                            or type(item[1][2]) is not dict or item[1][2]):
+                        raise _FileBackedObjectError()
+                    yield item[1]
+                    continue
                 if type(item) is tuple and len(item) == 4 and item[0] is task_token:
                     _, packet, features, rows = item
-                    # Check the actual job as the executor consumes it. Keep
-                    # sklearn's configured callable and original packet intact.
+                    # Check the actual job as the executor consumes it.
                     if (type(packet) is not tuple or len(packet) != 3 or type(packet[1]) is not tuple
                             or len(packet[1]) < 2 or packet[1][1] is not features or type(packet[2]) is not dict
                             or any(packet[2].get(key, _MISSING) is not row
                                    for key, row in zip(('train', 'test'), rows))):
                         raise ValueError(unverifiable)
+                    if process and fold_arguments:
+                        if len(packet[1]) < 3:
+                            raise ValueError(unverifiable)
+                        prepare(packet[1][2], target=True)
+                        for key in ('fit_params', 'score_params'):
+                            params = packet[2].get(key)
+                            if isinstance(params, dict):
+                                for value in dict.values(params):
+                                    prepare(value)
+                    if snapshots:
+                        # Bind process-safe values on the actual delayed fold.
+                        # The splitter, callbacks and final refit keep their inputs.
+                        function, args, kwargs = packet
+                        if len(args) < 3:
+                            raise ValueError(unverifiable)
+                        estimator, X_fold, y_fold, *rest = args
+                        kwargs = kwargs.copy()
+                        bound = snapshots
+                        target = snapshots.get(id(y_fold))
+                        if type(target) is _WorkerFoldArgument and target.portable:
+                            classes = _frozen_fold_classes(estimator, kwargs.get('parameters'))
+                            if classes is not None or target.target_labels:
+                                policy, reducers = _fold_serializer(backend)
+                                native = getattr(modules.get('joblib._memmapping_reducer'),
+                                                 'ArrayMemmapForwardReducer', None)
+                                native_labels = (type(backend) in (LokyBackend, MultiprocessingBackend)
+                                                 and policy == 'native' and type(reducers) is dict and all(
+                                    (cls is np.ndarray or cls is np.memmap) and type(reducer) is native
+                                    for cls, reducer in reducers.items()))
+                                bound = snapshots.copy()
+                                bound[id(y_fold)] = _WorkerFoldArgument(
+                                    target.original, target.worker_value, True, native_buffers=True,
+                                    frozen_classes=classes, native_labels=native_labels,
+                                    target_labels=target.target_labels)
+                        args = (estimator, bound.get(id(X_fold), X_fold), bound.get(id(y_fold), y_fold), *rest)
+                        for key in ('fit_params', 'score_params'):
+                            params = kwargs.get(key)
+                            if isinstance(params, dict) and any(id(v) in snapshots for v in dict.values(params)):
+                                kwargs[key] = {k: bound.get(id(v), v) for k, v in dict.items(params)}
+                        packet = function, args, kwargs
+                    if saved_dispatch is not None and not dispatched_tasks:
+                        local_calls.append((packet[0], packet[1], packet[2].copy()))
                     yield packet
                     continue
                 # A different task factory can bypass the binding above it
                 # even when its expression also refers to the ordinary one.
                 # Only unchanged inputs can go through an unobserved binder.
-                if defer_frame and prepared is _MISSING:
-                    prepared = _parallel_search_features(X, parallel, process=process)
-                if check_rows or defer_frame and prepared is not X:
+                if (snapshots or check_rows or (defer_frame or worker_features) and prepare_features(X) is not X
+                        or process and fold_arguments):
                     raise ValueError(unverifiable)
                 yield item
 
@@ -4833,7 +6456,7 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
             protected_batches.clear()
 
         def checked_parallel(tasks):
-            if defer_frame or check_rows:
+            if defer_frame or worker_features or check_rows or mapped_inputs or saved_dispatch is not None or local_objects:
                 tasks = checked_tasks(tasks)
             if shared_memory:
                 # The splitter or a callback may have changed the entered
@@ -4842,9 +6465,26 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                     raise ValueError(_LATE_PROCESS_INPUTS)
                 return parallel(tasks)
             if not process:
-                return _guard_serial_dispatch(parallel, dispatch_protocol, search, lambda: parallel(tasks))
-            results = parallel(tasks)
+                return _guard_serial_dispatch(parallel, dispatch_protocol, search, lambda: parallel(tasks),
+                                              local_objects=local_objects, thread_templates=thread_templates)
+            try:
+                results = (parallel(tasks) if saved_dispatch is None
+                           else _observe_inline_folds(parallel, tasks, local_calls, local_results))
+            except PicklingError as error:
+                # A scorer or prior fitted estimator may fail before joblib
+                # serializes our fold arguments. Preserve the native cause.
+                if (type(backend) in (LokyBackend, MultiprocessingBackend)
+                        and not all(map(_supports_numpy_text_class, bound_text_classes.values()))):
+                    error.add_note('A direct fold input also contains a NumPy text subclass that process folds '
+                                   'cannot preserve. Supply ordinary text with the intended payload, or use '
+                                   'a shared-memory backend for that input.')
+                raise
             if saved_dispatch is None:
+                return results
+            if (not dispatched_tasks and local_results and type(results) in (list, tuple)
+                    and len(results) == len(local_calls) == len(local_results)
+                    and all(seen is actual and seen is not _MISSING
+                            for seen, actual in zip(local_results, results))):
                 return results
             # A dispatcher can submit different jobs even after receiving a
             # protected batch of the same length. Verify the restored results.
@@ -4853,18 +6493,25 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
         cells = tuple(CellType(checked_parallel) if name == executor_slot else cell
                       for name, cell in zip(native_code.co_freevars, cells, strict=True))
 
-        pd = modules.get('pandas')
-
         def check_array(array, parents=()):
             _reject_mapped_objects(array, parallel)
             if _needs_process_snapshot(array, parallel):
                 raise ValueError(_UNKNOWN_FOLD_STORAGE)
 
         def delayed(function):
-            task = namespace[factory](function)
+            original = function
+            if process and fold_arguments:
+                function = update_wrapper(partial(_call_with_fold_arguments, function), original)
+            guarded = _SharedMemoryFold(function) if local_objects else None
+            create_task = namespace[factory]
+            # Select the callable once the concrete feature argument is bound.
+            # Ordinary features retain sklearn's original delayed callable.
+            task = None if worker_features and not fold_arguments else create_task(
+                update_wrapper(partial(guarded), original) if guarded is not None else function)
+            if not (defer_frame or worker_features or check_rows or mapped_inputs or saved_dispatch is not None or local_objects):
+                return task
 
             def bind(estimator, features, *args, **kwargs):
-                nonlocal prepared
                 if check_rows:
                     for key in ('train', 'test'):
                         if key not in kwargs:
@@ -4874,24 +6521,30 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                             _inspect_pandas_selector(row, pd, parallel, bind=check_array)
                         else:
                             check_array(row)
-                if defer_frame:
-                    if features is not X:
-                        raise ValueError(unverifiable)
-                    if prepared is _MISSING:
-                        prepared = _parallel_search_features(features, parallel, process=process)
-                    features = prepared
+                if defer_frame or worker_features:
+                    features = prepare_features(features)
+                if guarded is not None:
+                    guarded.args, guarded.kwargs = (estimator, features, *args), kwargs
+                    return task_token, task()
+                bound_task = task
+                if bound_task is None:
+                    call = (update_wrapper(partial(_call_with_fold_arguments, original), original)
+                            if type(features) is _WorkerFoldArgument else original)
+                    bound_task = create_task(call)
                 rows = (kwargs['train'], kwargs['test']) if check_rows else ()
-                return task_token, task(estimator, features, *args, **kwargs), features, rows
+                return task_token, bound_task(estimator, features, *args, **kwargs), features, rows
 
             return bind
 
         def evaluate_candidates(candidate_params, cv, *options):
             code, globals_ = native_code, namespace
-            if fold_code is not None and (defer_frame or check_rows):
+            if fold_code is not None and (process or defer_frame or check_rows or mapped_inputs or local_objects):
                 code, globals_ = fold_code, dict(namespace, _dwd_delay_fold=delayed)
             return FunctionType(code, globals_, closure=cells)(candidate_params, cv, *options)
 
         if not process:
+            base = fit_cells.get('base_estimator')
+            thread_templates = (getattr_static(search, 'estimator', None), base.cell_contents if base is not None else None)
             return evaluate_candidates(candidate_params, cv, *options)
 
         # sklearn selects "cv or checked" before collecting candidates.
@@ -5008,8 +6661,29 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
             if active_splits is not None and active_splits.fold_arrays:
                 install_worker_state(parallel, prepare_state=False)
 
-        cv = _SelectedSplits(checked if cv is None else cv, parallel if defer_frame else None,
+        cv = _SelectedSplits(checked if cv is None else cv, parallel if pandas_features else None,
                              check_splitter_state)
+        # A scorer, selected estimator, or candidate parameter can itself
+        # carry boxed text even when X, y and all routed metadata are numeric.
+        # Adapt the actual outgoing batch; serial evaluation and callbacks
+        # continue to see the original objects and native task functions.
+        saved_text_dispatch = _MISSING
+        text_dispatch = _fold_serializer(backend)[0] in ('native', 'forward')
+        if text_dispatch:
+            saved_text_dispatch = vars(parallel).get(dispatch_protocol[0], _MISSING)
+            native_dispatch = False
+            def transfer_batch(batch, forward):
+                if type(batch) is BatchedCalls:
+                    policy, _ = _fold_serializer(backend, dispatch=True)
+                    if policy == 'native' and native_dispatch:
+                        batch = _WorkerSearchBatch(batch, backend, search, None)
+                    elif policy in ('native', 'forward'):
+                        return _dispatch_native_batch(parallel, forward, _WorkerSearchBatch(batch, backend, search, None),
+                                                      required=False)
+                return forward(batch)
+            receiver = _intercept_batches(parallel, dispatch_protocol, transfer_batch)
+            native_dispatch = (type(receiver) is MethodType and receiver.__self__ is parallel
+                               and joblib_definition(receiver.__func__, _joblib_parallel, 'Parallel._dispatch'))
         # Reusable unused folds travel with the original search. Its
         # pickle hook may depend on the instance's identity or slots.
         try:
@@ -5021,6 +6695,8 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                 executor, name, saved = saved_dispatch
                 _restore_search_method(executor, name, saved)
                 saved_dispatch = None
+            if text_dispatch:
+                _restore_search_method(parallel, dispatch_protocol[0], saved_text_dispatch)
             if native_getstate is not _MISSING:
                 _restore_search_method(search, '__getstate__', saved_getstate)
                 native_getstate = _MISSING
@@ -5033,7 +6709,9 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
         input_cv = cv
         jobs = 2 if dynamic_jobs else search.n_jobs
         _reject_mapped_objects(cv, jobs)
-        if defer_frame and _uses_worker_processes(jobs):
+        if id(y) in pandas_inputs and _uses_worker_processes(jobs):
+            _prepare_pandas_argument(y, pd, _UNVERIFIED_EXECUTOR, check_only=True)
+        if pandas_features and _uses_worker_processes(jobs):
             # After setup, reject mapped object pointers before a splitter
             # can inspect X. Numeric snapshots wait for the worker tasks.
             _parallel_search_features(X, jobs, check_only=True)
@@ -5231,8 +6909,14 @@ def _custom_search_fit(search, fit, ordinary_lookup):
 
 
 def _require_shared_search_backend():
-    get_backend = getattr(_joblib_parallel, 'get_active_backend', None)
-    if not callable(get_backend) or not getattr(get_backend()[0], 'supports_sharedmem', False):
+    if safe_backend_lookup():
+        backend = _joblib_parallel.get_active_backend()[0]
+    else:
+        # An explicitly configured instance is already selected. An unknown
+        # implicit factory cannot certify the transport of an opaque fit.
+        config = getattr(_joblib_parallel._backend, 'config', None)
+        backend = config.get('backend') if type(config) is dict else None
+    if not _shared_search_transport(backend):
         raise ValueError('Use a shared-memory backend with this search implementation: '
                          "joblib.parallel_config(backend='threading') or backend='sequential'. "
                          'Keep that backend active throughout fit, even when n_jobs=1 on entry.')
@@ -5323,6 +7007,27 @@ def fit_shared_fold_search(search, X, y, **fit_params):
     The parent splitter and final refit receive the supplied frame. Each
     process evaluation prepares the worker frame when its first task is built.
     Keep training data stable during dispatch of that evaluation's tasks.
+    The stock process route also preserves supported pandas Series, DataFrame
+    and Index storage in targets and direct fit parameters such as sample
+    weights. This includes one-dimensional pandas features for estimators
+    accepting them. Fold workers preserve private edits to numeric buffers
+    in ordinary nested sequences and standard SciPy sparse feature matrices.
+    The splitter and final refit receive the original pandas objects.
+    Use owning arrays for mapped values in custom metadata. Supported object
+    inputs preserve the complete payload and types of boxed NumPy text scalars
+    ending in a NUL during fold fitting and scoring. This includes feature
+    cells, row and column labels, pandas names and passive scalar subclasses.
+    On standard joblib process queues the complete text is also available
+    in scorer options, estimator state and parameter-grid candidates, even
+    when the features and target contain only ordinary values.
+    Compound observations can contain mapping keys and values, sets and
+    nested sequences. Their ordinary pickle state supplies the actual
+    scalar and numeric data without extra iteration or array conversion.
+    For containers with their own encoding or backend-specific reducers,
+    supply ordinary values or use a shared-memory backend.
+    Numeric feature blocks retain joblib's native memmapping path when
+    feature labels require this protection. A custom scalar constructor or pickle
+    hook requires a shared-memory backend or ordinary label values.
     Explicit folds can be an iterable of train/test pairs or a stacked numeric
     ndarray. The helper prepares supported mapped fold indices using the
     executor sklearn selects for candidate evaluation, including after a
@@ -5485,10 +7190,8 @@ def _fit_validated_search(search, X, y, fit_params, stock_fit, evaluator, ordina
     defer_frame = type(X) is getattr(modules.get('pandas'), 'DataFrame', None)
     has_callbacks = entry_callbacks or _search_has_callbacks(search, stock_fit, evaluator)
     reason = _eligibility(search, X, y, fit_params, has_callbacks)
-    if reason is None:
-        active = getattr(_joblib_parallel, 'get_active_backend', None)
-        if callable(active) and active()[0].effective_n_jobs(1) != 1:
-            reason = 'search_options'
+    if reason is None and not safe_backend_lookup(require_stock_count=True):
+        reason = 'search_options'
     if reason is not None:
         info['reason'] = reason
         stored_jobs = getattr_static(search, 'n_jobs', _MISSING)
@@ -5496,6 +7199,7 @@ def _fit_validated_search(search, X, y, fit_params, stock_fit, evaluator, ordina
                         or getattr_static(type(stored_jobs), '__get__', None) is not None)
         # A dynamic n_jobs descriptor may select processes during sklearn's fit.
         jobs = 2 if dynamic_jobs else stored_jobs
+        process = None
         if jobs is None or isinstance(jobs, Integral):
             # Read stored data without binding a possibly stateful cv descriptor.
             # The fit-local check_cv sees the actual value after callback setup.
@@ -5520,18 +7224,19 @@ def _fit_validated_search(search, X, y, fit_params, stock_fit, evaluator, ordina
                     raise ValueError('This search implementation needs owning, fold-safe DataFrame '
                                      'features. Supply those features before fit.')
             if process:
-                _reject_mapped_objects(entry_cv, jobs)
+                _reject_mapped_objects(entry_cv, _UNVERIFIED_EXECUTOR)
                 if not defer_frame:
-                    X = _parallel_search_input(X, jobs)
+                    X = _parallel_search_input(X, _UNVERIFIED_EXECUTOR)
                 elif has_callbacks:
-                    _parallel_search_features(X, jobs, check_only=True)
-                y = _parallel_search_input(y, jobs)
-                fit_params = {key: _parallel_search_input(value, jobs) for key, value in fit_params.items()}
+                    _parallel_search_features(X, _UNVERIFIED_EXECUTOR, check_only=True)
+                y = _parallel_search_input(y, _UNVERIFIED_EXECUTOR)
+                fit_params = {key: _parallel_search_input(value, _UNVERIFIED_EXECUTOR)
+                              for key, value in fit_params.items()}
         # Even after validation a factory or splitter can change which
         # executor is entered. Inspect the real one before worker submission.
         return _fit_process_search(search, X, y, fit_params, stock_fit, evaluator,
                                    defer_frame=defer_frame, dynamic_jobs=dynamic_jobs,
-                                   has_callbacks=bool(has_callbacks))
+                                   has_callbacks=bool(has_callbacks), defer_numpy=process is None)
 
     candidates = _SharedCandidates(search, X, y, info)
     prior_scorer = vars(search).get('scorer_', _MISSING)

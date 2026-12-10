@@ -53,6 +53,55 @@ def test_preparation_supplies_native_ids_for_a_nested_classifier():
     assert checked.tolist() == [4, 5]
 
 
+def test_projected_extreme_ids_preserve_direct_fits_and_saved_targets():
+    pd = pytest.importorskip("pandas")
+    from dwd.gen_dwd import GenDWD
+    from dwd.kern_md import KernMD
+    from dwd.label_reporting import snapshot_classification_target, training_classes
+
+    maximum = np.finfo(float).max
+    ordinary = np.array([0] * 6 + [1] * 2)
+    values = np.where(ordinary, maximum, -maximum)
+    X = np.array([[-3.], [-2.], [-1.5], [-1.], [-.75], [-.5], [1.], [2.]])
+
+    class Projected(pd.Series):
+        def __array__(self, dtype=None, copy=None):
+            return values
+
+    supplied = Projected(np.zeros(len(X)))
+    classes = [-int(maximum), int(maximum)]
+    with np.errstate(all="raise"):
+        snapshot = snapshot_classification_target(supplied, mode="fit")
+        assert all(type(v) is int for v in snapshot)
+        assert training_classes(snapshot).tolist() == classes
+        for rows in (supplied, snapshot):
+            prepared = prepare_classification_target(rows)
+            _, checked = validate_dense_classification_data(BaseEstimator(), X, prepared)
+            assert checked.tolist() == [classes[j] for j in ordinary]
+            for make in (KernMD, GenDWD):
+                fit = make().fit(X, rows)
+                assert fit.classes_.dtype == object
+                assert all(type(v) is int for v in fit.classes_)
+                assert fit.classes_.tolist() == classes
+                predicted = make().fit(X, ordinary).predict(X)
+                assert fit.predict(X).tolist() == [classes[j] for j in predicted]
+
+
+def test_kernel_dwd_validation_uses_exact_extreme_training_and_held_labels():
+    from dwd.gen_kern_dwd import KernGDWD
+
+    X = np.array([[-3.], [-2.], [-1.5], [-1.], [-.75], [-.5], [1.], [2.]])
+    classes = np.array([-np.finfo(float).max, np.finfo(float).max])
+    codes = np.array([0] * 6 + [1] * 2)
+    options = dict(stopping="validation", max_iter=5)
+    with np.errstate(all="raise"):
+        control = KernGDWD(**options).fit(X, codes, validation_data=(X, codes))
+        fitted = KernGDWD(**options).fit(X, classes[codes], validation_data=(X, classes[codes]))
+        assert fitted.returned_iteration_ == control.returned_iteration_
+        np.testing.assert_array_equal(fitted.decision_function(X), control.decision_function(X))
+        np.testing.assert_array_equal(fitted.predict(X), classes[control.predict(X)])
+
+
 def test_comparison_preserves_distinct_string_ids():
     names = ["id", "id\0", "id\0A", "id\0B", "id"]
     dtype = np.dtypes.StringDType() if hasattr(np.dtypes, "StringDType") else object
@@ -105,6 +154,31 @@ def test_prediction_accuracy_respects_temporal_units_and_missing_rows():
                              np.array([30], dtype="timedelta64[D]"))
 
 
+@pytest.mark.parametrize("scalar", [np.datetime64, np.timedelta64])
+@pytest.mark.parametrize("representative", ["python", "pandas", "numpy"])
+def test_public_accuracy_counts_refitted_temporal_predictions(scalar, representative):
+    from dwd.kern_md import KernMD
+
+    native = np.array([1, 3, 1, 3], dtype=scalar(0, "us").dtype)
+    if representative == "python":
+        training = native.astype(object)
+    elif representative == "pandas":
+        pd = pytest.importorskip("pandas")
+        box = pd.Timestamp if scalar is np.datetime64 else pd.Timedelta
+        training = np.fromiter(map(box, native), dtype=object)
+    else:
+        training = np.fromiter(native, dtype=object)
+    X = np.array([[-1.], [1.]] * 2)
+    predictions = KernMD().fit(X, training).predict(X)
+    truth = native.astype(scalar(0, "ns").dtype)
+    assert label_accuracy_score(truth, predictions) == 1.
+    truth[1] += np.timedelta64(1, "ns")
+    truth[-1] = scalar("NaT", "ns")
+    left, right = classification_accuracy_targets(truth, predictions)
+    assert (left == right).tolist() == [True, False, True, False]
+    assert label_accuracy_score(truth, predictions, sample_weight=[1, 2, 4, 8]) == 5 / 15
+
+
 def test_snapshot_and_report_views_preserve_selected_text_rows():
     from dwd.label_reporting import reporting_label_views, snapshot_classification_target
 
@@ -123,6 +197,186 @@ def test_snapshot_and_report_views_preserve_selected_text_rows():
     assert calls == ["iter"]
     with pytest.raises(ValueError, match="mode"):
         snapshot_classification_target(rows, mode="unknown")
+
+
+def test_scoring_snapshot_owns_selected_pandas_values_and_original_scalar_types():
+    import pandas as pd
+    from dwd.label_reporting import reporting_label_views, snapshot_scoring_target
+
+    supplied = np.fromiter([np.int32(6), 7], dtype=object)
+    reads = []
+
+    class Selected(pd.Series):
+        def __array__(self, dtype=None, copy=None):
+            reads.append(1)
+            return supplied
+
+    observed = snapshot_scoring_target(Selected([90, 91]))
+    supplied[:] = 0
+    assert label_accuracy_score(observed, [6, 7]) == 1.
+    target, original = reporting_label_views(observed)
+    assert target.tolist() == [6, 7]
+    assert list(map(type, original())) == [np.int32, int]
+    assert reads == [1]
+
+
+@pytest.mark.parametrize("carrier", ["array", "series", "index", "frame"])
+def test_scoring_snapshot_preserves_temporal_categorical_validation(carrier):
+    import pandas as pd
+    from dwd.label_reporting import snapshot_scoring_target
+
+    dates = np.array(["2000-01-01", "2001-01-01"], dtype="datetime64[ns]")
+    labels = pd.Categorical.from_codes([0, 1], categories=pd.DatetimeIndex(dates))
+    truth = {"array": labels, "series": pd.Series(labels), "index": pd.CategoricalIndex(labels),
+             "frame": pd.DataFrame({"observed": labels})}[carrier]
+    stored = snapshot_scoring_target(truth)
+    native = dates.astype("datetime64[D]")
+    boxed = np.fromiter(native, dtype=object)
+    assert label_accuracy_score(truth, native) == 1.
+    assert label_accuracy_score(stored, native) == 1.
+    for value in (truth, stored):
+        with pytest.raises(ValueError):
+            label_accuracy_score(value, boxed)
+    dates[:] = np.datetime64("2005-01-01")
+    assert label_accuracy_score(stored, native) == 1.
+
+
+@pytest.mark.parametrize("column", [False, True])
+@pytest.mark.parametrize("domain", ["numeric", "datetime", "duration"])
+def test_sequence_snapshot_preserves_exact_class_values(domain, column):
+    from dwd.label_reporting import snapshot_classification_target
+
+    if domain == "numeric":
+        rows = [float(2**53), 2**53 + 1]
+        expected = np.array([2**53, 2**53 + 1], dtype=np.uint64)
+    else:
+        scalar = np.datetime64 if domain == "datetime" else np.timedelta64
+        # Promoting the second observation to picoseconds overflows int64.
+        rows = [scalar(1000, 'ps'), scalar(2**61 + 1, 'ns')]
+        expected = np.array([1, 2**61 + 1], dtype=scalar(0, 'ns').dtype)
+    if column:
+        rows = [[value] for value in rows]
+    for mode in ('observations', 'fit', 'score'):
+        target = np.array(snapshot_classification_target(rows, mode=mode), copy=True)
+        assert target.shape == ((2, 1) if column else (2,))
+        assert label_accuracy_score(target, expected) == label_accuracy_score(rows, expected) == 1.
+        assert label_accuracy_score(target, expected[::-1]) == 0.
+
+
+def test_dense_snapshot_checks_the_selected_pandas_array_once():
+    import pandas as pd
+    from dwd.label_reporting import snapshot_classification_target
+
+    class Projected(pd.Series):
+        def __array__(self, dtype=None, copy=None):
+            reads.append(1)
+            return supplied
+
+    reads = []
+    original = Projected([0, 1, 0])
+    for supplied in (np.array([0, 1, 0]), np.array([2**63, 2**63 + 4096], dtype=float),
+                     np.array([np.uint64(2**53 + 1), 0], dtype=object)):
+        normal = snapshot_classification_target(original)
+        guarded = snapshot_classification_target(original, require_unmasked_pandas=True)
+        assert reads == [1, 1]
+        assert guarded.dtype == normal.dtype
+        np.testing.assert_array_equal(guarded, normal)
+        reads.clear()
+    supplied = np.ma.array([0, 1, 0], mask=[0, 1, 0])
+    np.testing.assert_array_equal(snapshot_classification_target(original), supplied.data)
+    with pytest.raises(np.ma.MaskError, match='Masked pandas labels'):
+        snapshot_classification_target(original, require_unmasked_pandas=True)
+    assert reads == [1, 1]
+
+
+def test_dense_snapshot_preserves_inherited_and_delegated_pandas_sparse_labels():
+    import pandas as pd
+    from dwd.label_reporting import snapshot_classification_target
+
+    class Inherited(pd.Series):
+        pass
+
+    class Delegated(pd.Series):
+        def __array__(self, dtype=None, copy=None):
+            reads.append(1)
+            return super().__array__(dtype)
+
+    ids = [0, 2**53, 2**53 + 1] * 2
+    sparse = pd.arrays.SparseArray(np.array(ids, dtype=np.uint64), fill_value=0.)
+    # pandas validates category uniqueness before DWD sees the input.
+    # Keep the two wide IDs distinct during this independent construction.
+    levels = pd.arrays.SparseArray(np.array(ids[:3], dtype=np.uint64), fill_value=np.uint64(0))
+    categorical = pd.Categorical.from_codes([0, 1, 2] * 2, categories=pd.Index(levels))
+    for data in (sparse, categorical):
+        for cls in (pd.Series, Inherited, Delegated):
+            source = cls(data)
+            reads = []
+            normal = snapshot_classification_target(source)
+            guarded = snapshot_classification_target(source, require_unmasked_pandas=True)
+            assert guarded.dtype == normal.dtype
+            np.testing.assert_array_equal(guarded, normal)
+            if cls is Delegated:
+                assert reads == [1, 1]
+
+
+def test_snapshot_checks_selected_pandas_array_interface_validity_once():
+    import pandas as pd
+    from dwd.label_reporting import snapshot_classification_target
+
+    class Readings(pd.Series):
+        @property
+        def __array_interface__(self):
+            reads.append(1)
+            return {**values.__array_interface__, 'mask': validity}
+
+    values = np.array([0, 1, 1])
+    source = Readings(values)
+    for validity in (np.array([True, False, True]), np.array(True), None):
+        reads = []
+        np.testing.assert_array_equal(snapshot_classification_target(source), values)
+        if validity is None:
+            np.testing.assert_array_equal(snapshot_classification_target(source, require_unmasked_pandas=True), values)
+        else:
+            with pytest.raises(np.ma.MaskError, match='Masked pandas labels'):
+                snapshot_classification_target(source, require_unmasked_pandas=True)
+        assert reads == [1, 1]
+
+
+def test_guarded_pandas_snapshot_follows_selected_extension_interface():
+    import pandas as pd
+    from dwd.label_reporting import snapshot_classification_target
+
+    class InstrumentReadings(pd.arrays.IntegerArray):
+        @property
+        def __array_interface__(self):
+            reads.append(1)
+            return {**values.__array_interface__, 'mask': valid}
+
+    class DenseControl(pd.Series):
+        def __array__(self, dtype=None, copy=None):
+            return values
+
+    values = np.array([0, 1, 2])
+    valid = np.array([True, False, True])
+    data = InstrumentReadings(values, np.zeros(3, dtype=bool))
+    reads = []
+    for source in (data, pd.Series(data), pd.DataFrame({'reading': data}), DenseControl(data)):
+        reads.clear()
+        normal = snapshot_classification_target(source)
+        # pandas' frame and Series paths vary by version. The guard must
+        # follow the getter actually used by this public carrier.
+        count = len(reads)
+        if source is data:
+            assert count == 1
+        if isinstance(source, DenseControl):
+            assert count == 0
+        reads.clear()
+        if count:
+            with pytest.raises(np.ma.MaskError, match='Masked pandas labels'):
+                snapshot_classification_target(source, require_unmasked_pandas=True)
+        else:
+            np.testing.assert_array_equal(snapshot_classification_target(source, require_unmasked_pandas=True), normal)
+        assert len(reads) == count
 
 
 def test_temporal_report_keys_and_native_missing_classes():

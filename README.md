@@ -56,7 +56,7 @@ python -m pip install ./dwd-2.0.2-cp312-cp312-win_amd64.whl
 
 ### Install from this checkout
 
-**Standalone DWD 2.0.3.dev3.** At the DWD checkout root in a POSIX shell,
+**Standalone DWD 2.0.3.dev13.** At the DWD checkout root in a POSIX shell,
 PowerShell or Command Prompt, `python -m pip install .` builds the native
 helpers and requires a C compiler and linker. For a portable build in the
 same directory, choose the command for your shell.
@@ -84,8 +84,8 @@ run `python -m pip install ".[socp]"` at the checkout root.
 - **Published pair.** Ensemble DWD 0.4.1 requires exactly DWD 2.0.2. Use the
   hash-checked wheel recipe with `requirements-dwd.txt` from the extracted
   **0.4.1** Ensemble source archive. [Release archive](https://github.com/cheng338/ensemble-dwd/releases/download/v0.4.1/ensemble_dwd-0.4.1.tar.gz) · [Paired install instructions](https://github.com/cheng338/ensemble-dwd/blob/v0.4.1/README.md#install-the-041-release).
-- **Development pair.** Ensemble DWD 0.4.2.dev3 requires `dwd>=2.0.3.dev3,<2.1`.
-  Place its source checkout alongside the DWD 2.0.3.dev3 checkout named
+- **Development pair.** Ensemble DWD 0.4.2.dev13 requires `dwd>=2.0.3.dev13`.
+  Place its source checkout alongside the DWD 2.0.3.dev13 checkout named
   `dwd`. Follow **Install this checkout** in the Ensemble checkout's `README.md`
   for the paired native and portable commands.
 - The companion implements Chang Cheng's ensemble method in Chapter 5 of

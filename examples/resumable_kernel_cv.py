@@ -21,18 +21,19 @@ from time import perf_counter
 import warnings
 
 import numpy as np
-from joblib import Parallel, delayed, effective_n_jobs, parallel_config
+from joblib import Parallel, _parallel_backends, delayed, effective_n_jobs, parallel, parallel_config
 from joblib.externals.loky import ProcessPoolExecutor
 from joblib.parallel import AutoBatchingMixin, BACKENDS, ParallelBackendBase
 from joblib._parallel_backends import LokyBackend, SequentialBackend, ThreadingBackend
 from scipy.sparse import issparse
 from sklearn import config_context, get_config
 from sklearn.base import clone
-from sklearn.metrics import check_scoring
+from sklearn.metrics import check_scoring, pairwise
 from sklearn.model_selection import check_cv
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import ThreadpoolController
 
+from dwd.runtime import available_worker_cpus
 from dwd._validation import (_comparison_labels, _label_source_and_target, _pandas_target_array,
                              _reject_nat_training_labels,
                              _validate_prepared_X_y)
@@ -40,6 +41,8 @@ from dwd.cv import (DoL2LoD, _validate_score, _accuracy_correct, _accuracy_means
                     _stationarity_summary, _stock_stratified_splitter)
 from dwd.gen_kern_dwd import KernGDWD
 from dwd.kernel_utils import _kernel_job_request
+from dwd._kernel_workers import (joblib_definition as _joblib_definition, relative_width,
+                                 standard_named_thread_dispatch, stock_cpu_offset as _stock_cpu_offset)
 
 try:
     from ._grid_report import safe_summarize_grid
@@ -49,12 +52,12 @@ except ImportError:
 try:
     from ._cv_checkpoint import (
         CheckpointError, CheckpointBusyError, CheckpointRun, stable, digest,
-        array_fingerprint, runtime_fingerprint, io_path, write_receipt, write_json_atomic,
+        _file_hash, array_fingerprint, runtime_fingerprint, io_path, write_receipt, write_json_atomic,
         read_receipt, worker_lease, assert_generation)
 except ImportError:
     from _cv_checkpoint import (
         CheckpointError, CheckpointBusyError, CheckpointRun, stable, digest,
-        array_fingerprint, runtime_fingerprint, io_path, write_receipt, write_json_atomic,
+        _file_hash, array_fingerprint, runtime_fingerprint, io_path, write_receipt, write_json_atomic,
         read_receipt, worker_lease, assert_generation)
 
 
@@ -125,8 +128,48 @@ def _memory_allowances(budget_mib, worker_mib):
     return tuple(values)
 
 
+def _fold_kernel_workers(request):
+    """Resolve one explicit kernel allocation on the submitting thread."""
+    request = _kernel_job_request(request, resolve_relative=False)
+    if (type(request) is not int or request >= 0
+            or not _joblib_definition(effective_n_jobs, parallel, 'effective_n_jobs')):
+        return int(effective_n_jobs(request))
+    backend, _ = parallel.get_active_backend()
+    if not _stock_cpu_offset(backend):
+        return int(backend.effective_n_jobs(n_jobs=request))
+    if backend.effective_n_jobs(n_jobs=2) == 1:
+        return 1
+    return relative_width(request, available_worker_cpus)
+
+
+def _check_kernel_width(request, expected):
+    # sklearn decides whether to leave the caller by resolving this request
+    # again, including for an omitted n_jobs under the fold's private backend.
+    if pairwise.effective_n_jobs(_kernel_job_request(request)) != expected:
+        raise CheckpointError('The active backend does not honor the frozen kernel allocation')
+
+
+def _check_fold_kernel_widths(widths):
+    widths = set(widths)
+    # Check the executor and backend that sklearn actually uses for multiple
+    # slices. A custom count method is checked against both instances below.
+    if (any(width is not None and width > 1 for width in widths)
+            and not standard_named_thread_dispatch(skip_backend_count=True)):
+        raise CheckpointError('Worker threading backend differs from the frozen kernel allocation')
+    for width in widths:
+        _check_kernel_width(width, 1 if width is None else width)
+        if (width is not None and width > 1 and not _joblib_definition(
+                getattr_static(ThreadingBackend, 'effective_n_jobs', None), _parallel_backends,
+                'PoolManagerMixin.effective_n_jobs')):
+            # A custom resolver can treat the active backend and the new
+            # dispatcher differently. Constructing Parallel starts no pool.
+            dispatcher = Parallel(n_jobs=width, backend='threading')
+            if dispatcher._backend.effective_n_jobs(n_jobs=width) != width:
+                raise CheckpointError('The thread dispatcher does not honor the frozen kernel allocation')
+
+
 def _worker_plan(jobs, missing_folds, native_threads, budget_mib, worker_mib):
-    automatic_cpu_budget = (os.cpu_count() or 1) if jobs == -1 else None
+    automatic_cpu_budget = available_worker_cpus() if jobs == -1 else None
     requested = max(1, automatic_cpu_budget // native_threads) if jobs == -1 else jobs
     workers = min(requested, missing_folds)
     memory_cap = None
@@ -882,6 +925,7 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
     guard_options = {} if cv_native_threads == 1 else {'native_threads': cv_native_threads}
 
     def score_candidates():
+        _check_fold_kernel_widths(kernel_workers or ())
         _check_runtime(expected_runtime, **guard_options)
         assert_generation(directory, token)
         X_train, X_test = X[train, :], X[test, :]
@@ -890,8 +934,10 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
         if scale:
             started = perf_counter()
             scaler = StandardScaler()
-            X_train = scaler.fit_transform(X_train)
-            X_test = scaler.transform(X_test)
+            # The kernel preparation cache consumes positional arrays even
+            # when sklearn wraps a scaler's output in a pandas frame.
+            X_train = np.asarray(scaler.fit_transform(X_train))
+            X_test = np.asarray(scaler.transform(X_test))
             scaling_seconds = perf_counter() - started
         model = clone(clf)
         # The estimator's score compares complete text values and retains
@@ -931,6 +977,8 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
                 'diagnostics': diagnostics}
             _validate_receipt(record, identity_hash, fold_index, candidate_index,
                               candidate, len(train), len(test))
+            if kernel_workers is not None:
+                _check_fold_kernel_widths((kernel_workers[candidate_index],))
             _check_runtime(expected_runtime, check_inventory=False, **guard_options)
             assert_generation(directory, token)
             write_receipt(_receipt_path(directory, fold_index, candidate_index), record)
@@ -943,10 +991,6 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
     # that the planner can execute on the submitting thread.
     # A backend registered by name on the caller need not exist in loky
     # workers. Use stock instances so a one-job fold always runs inline.
-    threaded = any(width is not None and width > 1 for width in (kernel_workers or ()))
-    if threaded and BACKENDS.get('threading') is not ThreadingBackend:
-        # sklearn opens its own named threading backend for multiple jobs.
-        raise CheckpointError('Worker threading backend differs from the frozen kernel allocation')
     config = _JoblibConfig(backend=ThreadingBackend(), n_jobs=1)
     evaluate = partial(_resource_override, config, config.activate, score_candidates)
     # Serial folds already run in the caller's numerical configuration.
@@ -956,7 +1000,8 @@ def _run_fold(clf, X, y, train, test, candidates, fold_index, existing,
     ):
         _resource_override(lease, lambda: lease,
                            partial(_native_thread_limit, evaluate, limits=cv_native_threads))
-    return fold_index, records
+    # Return the fold's execution location only to this invocation's coordinator.
+    return fold_index, records, (os.getpid(), threading.get_ident())
 
 
 def _aggregate(records_by_fold, candidates, clf):
@@ -1107,7 +1152,7 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
     ``params`` follows ``dwd.cv.run_cv``: a dictionary of values or value lists.
     Duplicate candidates remain distinct. Jobs run across folds only; each
     worker uses ``cv_native_threads`` (default 1) and processes candidates serially.
-    ``jobs=-1`` divides logical CPU count by the native-thread count, allowing
+    ``jobs=-1`` divides the available process CPU budget by the native-thread count, allowing
     at least one worker and capped by the number of unfinished folds.
     Scaling, when requested, is fitted using each training fold only.
     Full-data scaling and the timed final fit use one estimator worker and
@@ -1125,6 +1170,8 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
     serialized. ``refit_best=True`` therefore performs fresh full-data fitting
     even when every CV evaluation was replayed. ``best_clf`` consumes scaled
     features when ``scaler`` is returned; apply that scaler before prediction.
+    Distinct text columns on a pandas training frame are checked in order
+    at prediction and are part of the checkpoint identity.
 
     Termination diagnostics are observational: they never exclude a finite
     scored candidate or change the first-maximum selection rule.
@@ -1155,10 +1202,22 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
         _validate_estimator(clone(clf).set_params(**candidate))
     if issparse(X):
         raise ValueError('This example requires dense real feature data.')
+    feature_names = None
+    pd = sys.modules.get('pandas')
+    if (pd is not None and isinstance(X, pd.DataFrame)
+            and not isinstance(X.columns, (pd.RangeIndex, pd.MultiIndex))
+            and any(isinstance(name, str) for name in X.columns)):
+        # Snapshot the schema before numeric conversion or the caller's splitter
+        # can change it. Only the coordinator uses the pandas helpers.
+        from dwd import _named_frame as frame_tools
+        feature_names = frame_tools._column_names(X)
     raw = np.asarray(X)
     if raw.dtype.kind not in 'biuf':
         raise ValueError('This example requires dense real numeric feature data.')
     X, y, class_codes, label_identity = _owned_inputs(X, y)
+    if feature_names is not None and len(feature_names) != X.shape[1]:
+        raise ValueError(f'The training frame has {len(feature_names)} column names '
+                         f'but its numeric feature width is {X.shape[1]}.')
     folds = _materialize_folds(cv, X, y, class_codes=class_codes)
     clf = clone(clf)
     guard_options = {} if cv_native_threads == 1 else {'native_threads': cv_native_threads}
@@ -1182,7 +1241,12 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
             else:
                 if not isinstance(request, Integral) or request == 0:
                     raise ValueError("kernel_kws['n_jobs'] must be a nonzero integer or None.")
-                kernel_workers.append(int(effective_n_jobs(_kernel_job_request(request))) if threaded else 1)
+                kernel_workers.append(_fold_kernel_workers(request) if threaded else 1)
+        # A complete or partial replay must use the same effective kernel
+        # widths as a fresh search, even when no fold worker starts.
+        fold_config = _JoblibConfig(backend=ThreadingBackend(), n_jobs=1)
+        _resource_override(fold_config, fold_config.activate,
+                           partial(_check_fold_kernel_widths, kernel_workers))
         expected_runtime = runtime_fingerprint(check_inventory=True, **fingerprint_options)
         identity = {
             'schema': _SCHEMA, 'example': 'resumable_kernel_cv',
@@ -1197,6 +1261,14 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                       for train, test in folds],
             'runtime': expected_runtime, 'native_threads': cv_native_threads,
             'kernel_workers': kernel_workers}
+        if feature_names is not None:
+            # JSON by itself gives a supplementary character and the literal
+            # surrogate pair the same spelling. Frame the exact UTF-8 bytes.
+            identity['feature_schema'] = {
+                'names_sha256': digest([name.encode('utf-8', 'surrogatepass').hex()
+                                        for name in feature_names]),
+                'pandas_version': pd.__version__,
+                'frame_tools_sha256': _file_hash(frame_tools.__file__)}
         checkpoint = CheckpointRun(run_dir, identity, resume=resume)
 
         def evaluate():
@@ -1222,8 +1294,12 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                 results = [_run_fold(*args) for args in pending_folds()]
             else:
                 results = _parallel_folds(pending_folds(), workers, cv_native_threads)
-            for fold_index, records in results:
+            fold_workers = set()
+            for fold_index, records, worker in results:
                 completed[fold_index] = records
+                fold_workers.add(worker)
+            plan.update(planned_workers=workers, workers=len(fold_workers),
+                        nominal_compute_threads=len(fold_workers) * cv_native_threads)
             checkpoint.assert_current()
             _check_runtime(expected_runtime, **guard_options)
             aggregate, all_cv_results = _aggregate(completed, candidates, clf)
@@ -1245,17 +1321,24 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                     nonlocal scaler, best_clf, final_runtime, refit_diagnostics
                     nonlocal refit_seconds, final_scaling_seconds
                     final_X = X
+                    if feature_names is not None:
+                        final_X = pd.DataFrame(X, columns=pd.Index(feature_names, dtype=object),
+                                               copy=False)
                     if scale:
                         scale_started = perf_counter()
-                        scaler = StandardScaler()
-                        final_X = scaler.fit_transform(X)
+                        scaler = (StandardScaler() if feature_names is None
+                                  else frame_tools._NamedStandardScaler())
+                        final_X = scaler.fit_transform(final_X)
                         final_scaling_seconds = perf_counter() - scale_started
                     best_clf = clone(clf).set_params(**best_params)
+                    request = (best_clf.kernel_kws or {}).get('n_jobs')
+                    _check_kernel_width(request, 1)
                     checkpoint.assert_current()
                     final_runtime = _check_runtime(expected_final_runtime, check_inventory=False)
                     fit_started = perf_counter()
                     best_clf.fit(final_X, y)
                     refit_seconds = perf_counter() - fit_started
+                    _check_kernel_width(request, 1)
                     if cv_native_threads != 1:
                         _check_runtime(expected_final_runtime, check_inventory=False)
                     try:
@@ -1273,9 +1356,11 @@ def run_resumable_cv(clf, X, y, params, run_dir, *, cv=5, scoring='accuracy',
                     _native_thread_limit(refit_serially, limits=1)
             checkpoint.assert_current()
             _check_runtime(expected_runtime, **guard_options)
+            if feature_names is not None:
+                _file_hash(frame_tools.__file__)
             try:
                 summary = _work_summary(completed, replayed, started, refit_seconds,
-                                         final_scaling_seconds, refit_best, workers,
+                                         final_scaling_seconds, refit_best, plan['workers'],
                                          refit_diagnostics, final_native_threads,
                                          final_runtime, best_index, cv_native_threads=cv_native_threads)
                 summary['cv_resource_plan'] = plan

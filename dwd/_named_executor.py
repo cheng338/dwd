@@ -266,6 +266,29 @@ def _inputs_ok(namespace, family, name):
     return _input_layout(namespace, name, False) is not None
 
 
+_JOB_COUNT_REFERENCE = _compiled_body("""\
+def effective_n_jobs(n_jobs=-1):
+    'Reference documentation.'
+    if n_jobs == 1:
+        return 1
+    backend, backend_n_jobs = get_active_backend()
+    if n_jobs is None:
+        n_jobs = backend_n_jobs
+    return backend.effective_n_jobs(n_jobs=n_jobs)
+""")
+
+
+@lru_cache(maxsize=8)
+def _standard_count_code(code):
+    return _same_body(code, _JOB_COUNT_REFERENCE)
+
+
+def stock_resolver(jobs):
+    return (type(jobs) is FunctionType and jobs is joblib.effective_n_jobs
+            and jobs is joblib.parallel.effective_n_jobs and jobs.__globals__ is vars(joblib.parallel)
+            and _standard_count_code(jobs.__code__))
+
+
 def _effective_jobs(namespace, n_jobs=None):
     # An enclosing parallel_config can change n_jobs=None between two calls
     # using exactly the same executor. This fact is never cached.
@@ -278,11 +301,21 @@ def _effective_jobs(namespace, n_jobs=None):
             or jobs is not getattr(parallel, 'effective_n_jobs', None) or jobs.__globals__ is not vars(parallel)
             or jobs.__code__.co_name != 'effective_n_jobs'):
         return 0
+    from ._validation import _PLAIN_INTEGER_TYPES
+    if ((type(n_jobs) is int or id(type(n_jobs)) in _PLAIN_INTEGER_TYPES)
+            and n_jobs == 1 and stock_resolver(jobs)):
+        # The actual joblib function returns here before selecting a backend.
+        return 1
+    # Shape recognition must not instantiate a registered application backend.
+    # An unknown width can qualify only when both executor paths match.
+    from ._kernel_workers import safe_backend_lookup
+    if not safe_backend_lookup():
+        return 0
     backend, inherited = active()
     from .kernel_utils import _stock_job_backend, _stock_job_count
     if not _stock_job_backend(backend):
         return 0
-    count = jobs(_stock_job_count(n_jobs, inherited))
+    count = jobs(_stock_job_count(n_jobs, inherited, backend))
     return int(count) if isinstance(count, Integral) else 0
 
 
@@ -335,19 +368,24 @@ def _writer_ok(namespace, family, name, forwarded):
     return cached[2] and _accepts_forwarded(code, forwarded)
 
 
+def cached_executor_layouts(code):
+    """Recognize the immutable code while checking live dependencies separately."""
+    global _last_layouts
+    cached = _last_layouts
+    if cached is None or cached[0] is not code:
+        cached = _last_layouts = code, _layouts(code)
+    return cached[1]
+
+
 def named_executor_ok(impl, evaluator=None, *, n_jobs=None, forwarded=()):
     """Verify the selected executor path and the helpers it actually loads."""
-    global _last_layouts
     namespace = vars(pairwise)
     if type(impl) is not FunctionType or impl.__globals__ is not namespace:
         return False
     code = impl.__code__
     if not _accepts_forwarded(code, forwarded):
         return False
-    cached = _last_layouts
-    if cached is None or cached[0] is not code:
-        cached = _last_layouts = code, _layouts(code)
-    serial, threaded, whole = cached[1]
+    serial, threaded, whole = cached_executor_layouts(code)
     euclidean = namespace.get('euclidean_distances')
     distinct = euclidean is not None and evaluator is not None and euclidean is not evaluator
     valid_threaded = (threaded is not None and (distinct or (whole and evaluator is None))

@@ -1198,6 +1198,12 @@ checks introduce no new timing claim.
 
 ## Linear-gradient reuse
 
+Linear MM steps assemble the intercept and coefficient gradient directly for an ordinary
+one-dimensional native float64 array and a float64 or Python float intercept. Array
+subclasses and other operand types retain NumPy insertion dispatch. Instrumentation
+inside NumPy's insertion routine sees only calls that use that routine. Exponent
+validation evaluates finiteness and positivity for every accepted real scalar.
+
 Eligible built-in float64 `GenDWD` iterations with `stopping='optimality'`
 reuse the gradient already evaluated at the current coefficients and intercept
 for the next MM step. The step formulas and arithmetic order, initialization,

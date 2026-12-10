@@ -86,6 +86,65 @@ recognizes the active sequential or threading backend on the scikit-learn
 executor. Process workers require verified inputs or a recognized batch
 transport.
 
+## Threaded searches with prefit pipeline steps
+
+Scikit-learn 1.9.1 can raise an `AttributeError` involving
+`_parent_callback_ctx` when two threaded folds fit the same `FrozenEstimator`
+step. With a numeric `error_score`, the failed fold can receive that score even
+when the refitted model predicts correctly.
+
+For stock joblib threading, the helper coordinates access to a shared frozen
+step during one candidate evaluation. On the recognized sklearn pipeline path,
+other preprocessing and fold scoring can run concurrently. Registered callbacks
+see sklearn's original estimator and callback context. A pipeline using a
+memory cache, an unfamiliar pipeline initializer, or a stock meta-estimator
+wrapping a pipeline can require synchronization of that enclosing fit.
+The helper follows standard named estimator and transformer lists, including
+NumPy string names. It also follows directly stored estimator arguments on
+classes using the standard scikit-learn parameter accessors. Subclasses can
+inherit these behaviors. Applications manage synchronization for estimators
+hidden behind custom iterators, properties or internally started threads. Run independent
+searches one at a time when they share a frozen wrapper or a mutable
+callback-aware fitted predictor.
+
+To compare prefit predictors, put one frozen wrapper per candidate in the
+parameter grid. The example uses two fitted predictors, `model_a` and `model_b`.
+
+```python
+from joblib import parallel_config
+from sklearn.frozen import FrozenEstimator
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+from dwd.model_selection import fit_shared_fold_search
+
+search = GridSearchCV(
+    Pipeline([("classifier", FrozenEstimator(model_a))]),
+    {"classifier": [FrozenEstimator(model_a), FrozenEstimator(model_b)]},
+    n_jobs=2, scoring="accuracy", error_score="raise",
+)
+with parallel_config(backend="threading"):
+    fit_shared_fold_search(search, X, y)
+```
+
+A nested setting such as `classifier__estimator` writes into the frozen
+wrapper shared by all its clones. The threaded helper rejects that mutation
+when the native fold clone retains the target wrapper, including a subclass
+that inherits its clone method. The helper checks each submitted fold's
+own estimator clone and current candidate settings after the splitter runs.
+Earlier candidates can finish fitting and scoring before a later fold
+reveals a shared setter target. If a grid-selected step container or estimator has
+its own copy behavior, the worker checks the object returned by scikit-learn's
+ordinary parameter clone before the setter runs. A copy can select a frozen
+wrapper from another declared part of the input. The helper checks the actual
+setter target against those original objects. Independently copied wrappers
+can receive their own candidate settings. A custom clone that supplies an
+externally held object must ensure that each fold can update it independently.
+The helper detects repeated use of that object before a second fold sets it.
+The first native clone or setter may already have had side effects.
+Use ordinary string names and keys
+when a custom name prevents the helper from identifying the setter. Whole-step replacement keeps each
+candidate's predictor separate. Use `n_jobs=1` for sequential setter behavior.
+
 ## Process-parallel fallback
 
 The worker handling below applies to this checkout and requires joblib 1.6.0
@@ -111,6 +170,15 @@ one of these arrays, writes through the copy are independent of the caller's
 mapping. Inputs that originally shared storage can receive separate copies.
 If final refitting relies on that shared storage, use a direct serial fit
 with the original arrays.
+When a custom backend factory or worker-count hook controls selection, the
+helper waits for scikit-learn to select its executor. For an executor that can
+send work to processes, it prepares supported NumPy snapshots for the folds.
+The splitter and final refit receive the original NumPy inputs in this case.
+If an unfamiliar executor also hides the selected backend, use owning arrays
+for features, targets, fit parameters and folds. When a custom process backend
+executes its folds inline, supported mapped numeric indices and file-backed
+object inputs can stay in the calling process. The helper rejects an actual
+process submission containing file-backed Python objects.
 Set the intended worker count before calling the helper. If a setup callback
 switches a serial search to process workers, make owning copies of affected
 mapped NumPy `X`, `y`, and direct array-valued fit parameters before calling the
@@ -160,6 +228,130 @@ and column indexes, including the stored frequency of datetime and timedelta
 indexes. Keep object references in memory. Other extension
 storage, custom indexes and objects in `DataFrame.attrs` follow their own
 serialization rules. This handling has been checked with pandas 2.2.3 and 3.1.0.
+
+**Pandas targets and fit parameters.** In a recognized process search,
+the helper prepares mapped buffers in an ordinary pandas Series, DataFrame
+or supported Index supplied as the target or a direct fit parameter, including
+sample weights. It prepares the worker inputs after the splitter has supplied
+the folds. The parent splitter and final refit retain their original pandas
+objects. Worker folds retain names, index labels, dtypes and pandas metadata.
+The data and index representations covered are the same as for feature tables.
+Use owning arrays for mapped buffers stored in custom metadata. A file-backed
+object buffer in the supported data or index storage requires an in-memory
+copy before process fitting.
+
+Estimators that accept one-dimensional features can also receive a pandas
+Series, Index or supported extension array as `X`. The same worker checks
+apply to their data, names and index. For ordinary nested sequence features
+and standard SciPy sparse inputs, process folds preserve private edits in
+mapped NumPy buffers. Sparse inputs stay sparse. When scikit-learn
+normalizes a sparse feature matrix to CSR, workers use that representation.
+
+Supported feature, target and direct fit-parameter inputs can contain boxed
+NumPy strings or byte strings whose payload ends in a NUL. Workers retain the
+scalar types and full values during fold fitting and scoring. This includes
+object-array cells, one-column target sequences, pandas row and column labels,
+axis names, and passive NumPy text subclasses with ordinary instance fields
+or slots. Compound observations can use mappings, sets and nested sequences,
+including mapping keys used by `DictVectorizer` and tokens used by
+`FeatureHasher`. Workers retain boxed scalars and private numeric values
+exposed by the input's ordinary pickle state. The helper does not call
+application-defined mapping accessors, iterators or array providers to inspect
+that state before dispatch. An encoder that replaces its input with opaque
+bytes controls those bytes. For a container that depends on a backend-specific
+serialization policy, supply ordinary values or use a shared-memory backend.
+Ordinary numeric feature blocks still use joblib's native transfer
+and automatic memmapping when feature labels need this handling. For a NumPy
+text subclass with a custom constructor or pickle hook, use a shared-memory
+backend or supply ordinary text carrying the intended values. Application
+estimators, scorers and selectors retain their configured pickle reducers.
+On standard joblib process queues, boxed NumPy text in scorer options,
+estimator parameters and parameter-grid candidates retains its complete
+payload. For example, an F1 scorer can use a NUL-terminated `np.str_` as
+its positive label, and a vectorizer can use it as a vocabulary key.
+An exact NumPy text scalar shared by the scorer, target or fit metadata
+also shares one worker representative when these values use the standard
+reducers. A custom fit override controls its own worker inputs.
+
+A stock process fold can share importable passive class labels between a
+candidate estimator and its target. The helper recognizes labels in the
+native storage of package predictions, NumPy arrays, standard containers and
+pandas targets. Their ordinary scalar fields, lists, tuples, dictionaries and
+owning numerical arrays can share the same joblib pickle as the estimator.
+This also preserves shared representatives for ordinary `Decimal`, `Fraction`,
+`UUID`, date, time and duration values, and pandas timestamps, durations,
+intervals and periods with standard calendar frequencies. Timezones include
+standard fixed offsets, named `ZoneInfo` zones, and ordinary dateutil UTC,
+fixed-offset and local zones, plus ordinary named zones read from a TZif file
+or dateutil's bundled zone database. This includes timestamps
+parsed row by row from ISO strings with `Z` or a numeric offset. Other timezone
+providers, custom calendar state and registered scalar reducers use the
+target's guarded serialization.
+
+For a frozen package classifier, the helper also checks shared custom
+representatives that require an opaque reduction. The worker checks the
+predictor after scikit-learn applies the candidate parameters and before
+fold fitting or scoring. This includes whole, named and nested pipeline
+step replacements and passive step records. When the stock setter replaces
+the final predictor, its discarded template may drop state in its configured
+reducer. The helper checks the configured candidate on both sides of
+transport, then checks the worker's fitted class stores after scikit-learn
+clones the estimator and sets its parameters. A selected frozen classifier
+whose stored labels were created independently of the fold target can retain
+its usual process scores. If just one stored class was shared with the target,
+the worker checks that representative. Replacing only a preprocessing step
+leaves the final predictor subject to the same check. The worker follows stock fitted delegates such
+as a search's `best_estimator_` or RFE's `estimator_`. Fitted stock
+bagging, voting and calibration classifiers can produce labels from their
+own class arrays or a fitted label encoder. When one of these predictors
+overrides `predict` or its encoder overrides `inverse_transform`, the
+helper checks the stored public class vector and any known encoder class
+vector for original target representatives. Use threading for identity-sensitive
+scoring if an override emits labels from private state. For a nested stock
+grid or randomized search, the helper inspects the possible final
+predictors in finite stored choices. An inner grid that replaces every frozen leaf
+with a fresh classifier can run with the original fold scores. A randomized
+search whose finite choices include a frozen predictor can require threads
+for opaque shared labels, even when its seed would draw only fresh predictors.
+The helper leaves sampling and refit callbacks to scikit-learn. For an
+unsampled distribution on a nested parameter, it can recognize a numeric or
+string constraint on the configured stock estimator. Unrecognized constraints
+and custom setters retain the conservative check. When a
+shared representative cannot be preserved or its source cannot be verified
+after transport, the helper reports an error before scoring. A threading
+backend or a single worker keeps the original class objects together.
+
+A classifier adapter can declare its output label source with
+`@dwd.labels.single_estimator_fold_delegate`. Use the decorator on a concrete
+sklearn `BaseEstimator` and `MetaEstimatorMixin` whose fit clones its
+`estimator` constructor parameter and whose predictions use only the fitted
+`estimator_` for class labels. Both must be ordinary instance dictionary
+attributes on an importable class. The adapter must use sklearn's standard
+clone and parameter methods. Put application mixins before `BaseEstimator`
+so its state methods follow scikit-learn's serialization order. A custom
+class reduction, attribute lookup or incompatible method resolution order
+raises `TypeError` at declaration. This lets
+the search check the selected fitted class arrays against the target while
+keeping independently created class representatives distinct. Subclasses
+require their own declaration. Replaced methods, instance overrides and
+subsequently configured process reducers retain the conservative frozen-estimator checks.
+
+Use a threading backend when identity-sensitive labels rely on custom
+selection hooks or an opaque reducer outside this check. A reducer that creates
+replacement labels or writes a private byte stream controls those replacements.
+Supported value-label representations, independently created labels and fresh
+estimators keep their usual scoring behavior. When the frozen classifier and
+target share a representative with an unsupported timezone or reducer, the
+process check can raise before a standard value-based scorer runs, even if
+that scorer succeeds with threads. Use a threading backend for that input.
+
+Reusing a fitted search can also send the previous best estimator with
+scikit-learn's callback state. If that state or a scorer fails to pickle
+before the process receives its data, joblib's original `PicklingError`
+and cause are preserved. When a directly observed fold input also has an
+unsupported NumPy text class, the exception carries a note identifying that
+additional restriction. A fresh search with the same inputs can expose the
+fold-input error directly.
 
 **Sparse integer class IDs.** If a pandas sparse target would round class
 IDs during validation or fold selection, the helper asks you to prepare an
