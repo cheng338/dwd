@@ -8,6 +8,11 @@ license remain credited in the [README](README.md) and [license](LICENSE.txt).
 
 ## 2.0.3.dev13 (development)
 
+- Restore KernMD training and prediction with NumPy variable-width numeric
+  strings on versions where the initial scikit-learn dtype check fails.
+  Centered linear models still validate the converted binary64 coordinates.
+- Restore serial shared-fold searches with scikit-learn 1.10.0 on CPython
+  3.12. Registered callbacks continue to receive ordinary sklearn inputs.
 - Preserve the observed class-label representation used to score held-out predictions.
 - Check for retained masks when reading pandas categorical labels for a checkpoint.
 

@@ -325,8 +325,8 @@ accelerator's artifact path, native-screen capability and process-local
 identity tokens. Persistent cache records identify the artifact by content.
 The tokens are used only while the process that observed them is running.
 
-DWD 2.0.3.dev2 adds `dwd.prediction.supports_threaded_prediction_v1(model)`.
-It returns a Boolean for scheduling distinct stock dense Gaussian binary
+`dwd.prediction.supports_threaded_prediction_v1(model)` returns a Boolean
+for scheduling threaded prediction across distinct stock dense Gaussian binary
 models with integer labels. Query the fitted model on each call. Each
 model must receive its original dense float64 query views and batches.
 The caller manages shared-memory threads, native budgets and arithmetic

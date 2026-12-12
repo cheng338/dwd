@@ -10,6 +10,12 @@ from sklearn.model_selection import GridSearchCV
 from dwd.model_selection import fit_shared_fold_search
 
 
+if hasattr(GridSearchCV, "set_callbacks"):
+    from sklearn.callback import FitCallback
+else:
+    FitCallback = object
+
+
 pytestmark = pytest.mark.usefixtures("search_parent_native_thread")
 
 
@@ -120,7 +126,7 @@ class _StorageRegressor(RegressorMixin, BaseEstimator):
         return -float(np.mean(np.abs(self.predict(X) - _signal(expected, self.kind))))
 
 
-class _SwitchToProcesses:
+class _SwitchToProcesses(FitCallback):
     def setup(self, estimator, context):
         estimator.n_jobs = 2
 

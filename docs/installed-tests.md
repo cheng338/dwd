@@ -62,11 +62,12 @@ implementation layout.
   wheel, use its release tag or source distribution. For a development wheel,
   use its exact source archive or checkout, since several revisions can share
   the same development version.
-- Put exactly one compatible DWD wheel in a dedicated wheel directory. The
-  default example expects a native wheel; see the portable variant below.
-- Replace every quoted absolute-path placeholder before running a command.
-  Choose a new environment and an absent test-bundle destination outside the
-  source checkout. Use separate destinations for separate wheel variants.
+- Start in the parent directory of `dwd-source` (the source tree) and
+  `dwd-wheels` (a directory containing exactly one compatible DWD wheel).
+  The example uses a native wheel. See below for the portable variant.
+- The commands create `dwd-wheel-env` and `dwd-installed-tests` alongside
+  the source tree. Neither directory should already exist. Use separate
+  environments and test bundles for separate wheel variants.
 - This recipe's route checker targets standard GIL-enabled x86-64 CPython 3.11
   and 3.12 with binary64 arithmetic on Windows or Linux. It does not qualify
   other architectures or free-threaded interpreters. This bounded validation
@@ -77,7 +78,7 @@ activation command for your shell. From then on, `python` must refer to that
 environment, not your working environment:
 
 ```shell
-python -m venv "/absolute/path/dwd-wheel-env"
+python -m venv dwd-wheel-env
 ```
 
 After activation, confirm its interpreter and prefix:
@@ -92,21 +93,18 @@ package index or wheel cache. Do not substitute an editable installation.
 
 ## Install, verify and test
 
-Run these commands with the activated environment. They use absolute paths, so
-the installation and bundle preparation do not depend on the current directory:
+Run these commands from the same parent directory with the environment active.
 
 ```shell
-python -I -B "/absolute/path/dwd-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/dwd-wheels" --extras test
-python -I -B "/absolute/path/dwd-source/tests/ci_artifacts.py" bundle --source "/absolute/path/dwd-source" --destination "/absolute/path/dwd-installed-tests"
-cd "/absolute/path/dwd-installed-tests"
-python -I -B tests/ci_artifacts.py check --dwd-wheel-dir "/absolute/path/dwd-wheels" --backend native --route-contract current --expected-platform windows --expected-python 3.12
+python -I -B dwd-source/tests/ci_artifacts.py install --wheel-dir dwd-wheels --extras test
+python -I -B dwd-source/tests/ci_artifacts.py bundle --source dwd-source --destination dwd-installed-tests
+cd dwd-installed-tests
+python -I -B tests/ci_artifacts.py check --dwd-wheel-dir ../dwd-wheels --backend native --route-contract current --expected-platform windows --expected-python 3.12
 python -I -B -m pytest tests -o "python_files=test*.py" -ra
 ```
 
 Set `--expected-platform` to `linux` on Linux and `--expected-python` to `3.11`
-when that is the selected interpreter. These flags assert the intended runtime;
-they do not emulate it. The `cd` example works in PowerShell and POSIX shells;
-with Windows Command Prompt, use `cd /d` when changing drives.
+when that is the selected interpreter. These flags check the actual runtime.
 
 Require the artifact check to succeed before running pytest, and require both
 commands to succeed before claiming qualification. Do not ignore an origin,
@@ -125,23 +123,23 @@ SOCP tests then skip. The full `test` extra includes the conic tests.
 identity. Likewise, `-P`, a different pytest import mode or changing directories
 alone does not replace the artifact check and detached bundle.
 
-The `released-1.3.19` route contract describes historical DWD 1.3.19 route
-expectations. Use it with that version's matching artifacts and tests. For
-DWD 2.0.1, 2.0.2 and this development checkout, use `current`. The [CI workflow](../.github/workflows/tests.yml)
-defines the build matrix. It builds a source distribution, verifies its contents, builds the wheel from
-that distribution and qualifies the installed artifact. This page reuses those
-helpers; it does not introduce a second build or validation implementation.
+Use `--route-contract current` for this checkout. The historical
+`released-1.3.19` contract requires the matching DWD 1.3.19 artifacts and tests.
+The [CI workflow](../.github/workflows/tests.yml) defines the build matrix.
+It builds and verifies a source distribution, builds the wheel from that
+distribution and qualifies the installed artifact using the same helpers.
 
 ## Focused dependency checks before release
 
 Run these cases before a release and when changing dependency minimums,
 spectral fitting, sparse conversion, pandas targets or scikit-learn integration.
 Use a fresh CPython 3.12 environment and the detached test bundle for the
-candidate wheel. From the bundle directory, substitute the wheel's actual
-absolute filename in the first command.
+candidate wheel. Run these commands from `dwd-installed-tests`. Replace
+`candidate.whl` with the actual filename in `dwd-wheels`, keeping the
+`[test-base]` suffix.
 
 ```shell
-python -m pip install -c tests/scipy-floor.txt "/absolute/path/to/candidate.whl[test-base]"
+python -m pip install -c tests/scipy-floor.txt "../dwd-wheels/candidate.whl[test-base]"
 python -m pip check
 python -I -c "import numpy, pandas, scipy, sklearn; assert (numpy.__version__, pandas.__version__, scipy.__version__, sklearn.__version__) == ('1.26.3', '2.2.0', '1.11.4', '1.6.1')"
 python -I -B -m pytest -q tests/test_scale_relative_psd.py::test_spectral_fit_preserves_subnormal_gram_under_strict_overflow tests/test_sparse_integer_coordinates.py::test_non_native_endian_integer_cancellation tests/test_shared_fold_search.py::test_svc_fallback_with_int32_dia_array_matches_dense_search tests/test_compatibility.py::test_routed_cross_validation_without_params

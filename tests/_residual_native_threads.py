@@ -10,8 +10,13 @@ import psutil
 
 
 if sys.platform == "darwin":
+    from ctypes.util import find_library
+
+    _libproc = find_library("proc")
+    if _libproc is None:
+        raise OSError("Cannot locate libproc for native thread observation")
     # libproc.h: int proc_pidinfo(int, int, uint64_t, void *, int).
-    _proc_pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    _proc_pidinfo = ctypes.CDLL(_libproc, use_errno=True).proc_pidinfo
     _proc_pidinfo.argtypes = (
         ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
     )

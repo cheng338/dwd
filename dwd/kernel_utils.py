@@ -121,6 +121,19 @@ def _named_kernel_options(**options):
     return options
 
 
+def _string_features(estimator, X, kernel):
+    # Some NumPy versions reject isdtype(StringDType(), ...) in sklearn's
+    # initial finite check. A plain array retains its strings for kernel
+    # evaluators. Centered fit and scoring check the converted binary64
+    # values. Subclasses can trigger earlier conversion by reporting a
+    # different dtype, so they must retain sklearn's original finite check.
+    if type(X) is not np.ndarray or X.dtype.kind != 'T':
+        return False
+    from .kern_md import KernMD
+    return (isinstance(estimator, KernMD)
+            and (callable(kernel) or (type(kernel) in (str, np.str_) and kernel != 'precomputed')))
+
+
 def _centered_query_scorer(plane, X, exact_sparse):
     from ._linear_kernmd import check_arithmetic, check_finite_values
     check_arithmetic()
@@ -335,8 +348,10 @@ class KernelClfMixin(_FeatureClassifierMixin):
                 X = promote_cosine_query(X, self._Xfit)
             elif isinstance(kernel, str) and not callable(kernel) and kernel != 'precomputed':
                 X = promote_kernel_query(X, self._Xfit)
-            X = promote_sparse_features(X, force_float64=self._prediction_input_dtype == np.float64)
-            X = check_array(X, dtype=self._prediction_input_dtype, accept_sparse='csr')
+            dtype = self._prediction_input_dtype
+            X = promote_sparse_features(X, force_float64=dtype == np.float64)
+            strings = dtype == 'numeric' and _string_features(self, X, kernel)
+            X = check_array(X, dtype=dtype, accept_sparse='csr', ensure_all_finite=not strings)
         else:
             X = exact_query
         if getattr(self, 'kernel_', self.kernel) != 'precomputed':

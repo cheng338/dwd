@@ -40,7 +40,9 @@ from joblib import Parallel
 from numpy.ma.mrecords import MaskedRecords
 from sklearn import get_config, model_selection
 from sklearn.base import BaseEstimator, MetaEstimatorMixin
+from sklearn.metrics import accuracy_score
 from sklearn.model_selection import GridSearchCV, ParameterGrid
+from sklearn.utils import Bunch
 
 from ._fit_state import fit_with_cleanup
 from ._kernel_workers import _process_fallback, joblib_definition, safe_backend_lookup
@@ -234,11 +236,56 @@ def _kernel_supported(kernel, kwargs):
         return False
 
 
-@lru_cache(maxsize=1)
-def _callback_references():
+@lru_cache(maxsize=4)
+def _callback_references(routed, *, checked_depth=False):
     # Qualify the native context constructor and the events a candidate job
-    # can dispatch. These nonexecuted reference bodies are adapted from scikit-learn
-    # (BSD-3-Clause, LICENSE.txt) and compiled on the running interpreter.
+    # can dispatch. These bodies are adapted from scikit-learn (BSD-3-Clause,
+    # LICENSE.txt) and compiled on the running interpreter. Only a matching
+    # native propagation body can use the variant that checks depth reads.
+    if routed:
+        site = '''        lambda: (self, X, y, routed_params)
+        root_callback_ctx = self.initialize(max_subtasks=1 + (self.refit is not False))
+        X, y = indexable(X, y)
+        params = _check_method_params(X, params=params)
+        routed_params = self._get_routed_params_for_fit(params)
+        return root_callback_ctx.call_on_fit_task_begin()'''
+        routing = '''        new_ctx._callbacks_routing = (
+            get_routing_for_object(new_ctx._callbacks)
+            if new_ctx._callbacks and _routing_enabled() else None
+        )
+'''
+        metadata = '''        if not metadata:
+            metadata = {{}}
+        elif _routing_enabled():
+            metadata = self._route_metadata(metadata, "{hook}")
+        else:
+            metadata = self._get_manual_routing_params(metadata, "{hook}")
+'''
+        automatic = 'AutoPropagatedCallbackMixin'
+        setter = '_set_callbacks(%s)'
+        warning = '''            sub_estimator_name = sub_estimator.__class__.__name__
+            warning_message = (
+                f"The auto-propagated callbacks attached to {self.estimator_name} will "
+                f"not be propagated to {sub_estimator_name} because the latter does "
+                "not support callbacks."
+            )
+            root_context = get_context_path(self)[0]
+            key = (self.estimator_name, sub_estimator_name)
+            if key not in root_context._subestimator_support_warnings:
+                warnings.warn(warning_message)
+                root_context._subestimator_support_warnings.add(key)'''
+    else:
+        site = '''        lambda: self
+        return self.initialize(max_subtasks=1 + (self.refit is not False)).call_on_fit_task_begin()'''
+        routing = ''
+        metadata = ''
+        automatic = 'AutoPropagatedCallback'
+        setter = 'set_callbacks(*%s)'
+        warning = '''            warnings.warn(
+                f"The estimator {sub_estimator.__class__.__name__} does not support "
+                f"callbacks. The callbacks attached to {self.estimator_name} will not "
+                f"be propagated to this estimator."
+            )'''
     source = """
 import uuid
 import warnings
@@ -246,9 +293,8 @@ from datetime import datetime, timezone
 from sklearn.callback import CallbackContext
 
 class Readers:
-    def site(self):
-        lambda: self
-        return self.initialize(max_subtasks=1 + (self.refit is not False)).call_on_fit_task_begin()
+    def site(self, X, y, params):
+%(site)s
 
     def initialize(self, task_name, task_id, max_subtasks, sequential_subtasks):
         'Reference.'
@@ -262,7 +308,7 @@ class Readers:
         self._skl_callbacks_to_teardown = []
         for callback in getattr(self, '_skl_callbacks', []):
             if not (
-                isinstance(callback, AutoPropagatedCallback)
+                isinstance(callback, %(automatic)s)
                 and hasattr(self, '_parent_callback_ctx')
             ):
                 self._skl_callbacks_to_teardown.append(callback)
@@ -273,7 +319,7 @@ class Readers:
         'Reference.'
         new_ctx = cls.__new__(cls)
         new_ctx._callbacks = getattr(estimator, '_skl_callbacks', [])
-        new_ctx.estimator_name = estimator.__class__.__name__
+%(routing)s        new_ctx.estimator_name = estimator.__class__.__name__
         new_ctx.task_name = task_name
         new_ctx.task_id = task_id
         new_ctx.max_subtasks = max_subtasks
@@ -281,9 +327,10 @@ class Readers:
         new_ctx.parent = None
         new_ctx.root_uuid = uuid.uuid4()
         new_ctx.init_time = datetime.now(timezone.utc)
-        new_ctx._children_map = {}
+        new_ctx.%(children)s
         new_ctx.source_estimator_name = None
         new_ctx.source_task_name = None
+%(warnings)s
         if hasattr(estimator, '_parent_callback_ctx'):
             parent_ctx = estimator._parent_callback_ctx
             new_ctx._merge_with(parent_ctx)
@@ -294,7 +341,7 @@ class Readers:
 
     def begin(self, *, estimator, X=None, y=None, metadata=None, reconstruction_attributes=None):
         'Reference.'
-        self._call_hooks(
+%(begin)s        self._call_hooks(
             estimator,
             hook_name="on_fit_task_begin",
             X=X,
@@ -306,7 +353,7 @@ class Readers:
 
     def end(self, *, estimator, X=None, y=None, metadata=None, reconstruction_attributes=None):
         'Reference.'
-        return self._call_hooks(
+%(end)s        return self._call_hooks(
             estimator,
             hook_name="on_fit_task_end",
             X=X,
@@ -320,7 +367,7 @@ class Readers:
         bad_callbacks = [
             callback.__class__.__name__
             for callback in getattr(sub_estimator, "_skl_callbacks", [])
-            if isinstance(callback, AutoPropagatedCallback)
+            if %(probe)s(callback, %(automatic)s)
         ]
         if bad_callbacks:
             raise TypeError(
@@ -335,24 +382,20 @@ class Readers:
         callbacks_to_propagate = [
             callback
             for callback in self._callbacks
-            if isinstance(callback, AutoPropagatedCallback)
+            if %(probe)s(callback, %(automatic)s)
             and (
-                callback.max_propagation_depth is None
-                or self._propagation_depth < callback.max_propagation_depth
+                %(depth)s is None
+                or self._propagation_depth < %(limit)s
             )
         ]
         if callbacks_to_propagate and not hasattr(sub_estimator, "set_callbacks"):
-            warnings.warn(
-                f"The estimator {sub_estimator.__class__.__name__} does not support "
-                f"callbacks. The callbacks attached to {self.estimator_name} will not "
-                f"be propagated to this estimator."
-            )
+%(warning)s
             callbacks_to_propagate = []
 
         if callbacks_to_propagate:
             self._propagated_callbacks = callbacks_to_propagate
             curr_callbacks = getattr(sub_estimator, "_skl_callbacks", [])
-            sub_estimator.set_callbacks(*(curr_callbacks + callbacks_to_propagate))
+            sub_estimator.%(attach)s
 
         try:
             yield
@@ -363,9 +406,16 @@ class Readers:
                     for cb in sub_estimator._skl_callbacks
                     if cb not in callbacks_to_propagate
                 ]
-                sub_estimator.set_callbacks(*kept_callbacks)
+                sub_estimator.%(restore)s
             del sub_estimator._parent_callback_ctx
-"""
+""" % dict(begin=metadata.format(hook='on_fit_task_begin'), end=metadata.format(hook='on_fit_task_end'),
+           site=site, routing=routing, children='_children_ids = tuple()' if routed else '_children_map = {}',
+           warnings='        new_ctx._subestimator_support_warnings = set()' if routed else '',
+           automatic=automatic, warning=warning.replace('warnings.warn(', '_dwd_warn(') if checked_depth else warning,
+           attach=setter % '(curr_callbacks + callbacks_to_propagate)',
+           restore=setter % 'kept_callbacks', probe='_dwd_probe' if checked_depth else 'isinstance',
+           depth='_dwd_depth(callback)' if checked_depth else 'callback.max_propagation_depth',
+           limit='_dwd_depth(callback, compare=True)' if checked_depth else 'callback.max_propagation_depth')
     module = compile(source, '<sklearn callback readers>', 'exec', dont_inherit=True)
     readers = next(item for item in module.co_consts if type(item) is CodeType)
     return tuple(item for item in readers.co_consts if type(item) is CodeType)
@@ -375,24 +425,29 @@ class Readers:
 def _search_callback_initializer(fit):
     # Bind the method the fit body actually calls to create its root context.
     # An unrelated old method can still be present after an upstream rename.
-    site = _callback_references()[0]
-    pattern = list(get_instructions(site))
-    start = next(i for i, op in enumerate(pattern) if op.argval == 'initialize') - 1
-    end = next(i for i, op in enumerate(pattern) if op.argval == 'call_on_fit_task_begin')
-    pattern = pattern[start:end + 1]
+    # Since 1.10 fit stores the root context across input and metadata
+    # preparation. Match the whole interval, including which local is read.
     ops = list(get_instructions(fit))
     end = next((i for i, op in enumerate(ops) if op.argval == 'call_on_fit_task_begin'), -1)
+    if end < 1:
+        return None
+    routed = ops[end - 1].argval == 'root_callback_ctx'
+    site = _callback_references(routed)[0]
+    pattern = list(get_instructions(site))
+    start = next(i for i, op in enumerate(pattern) if op.argval == 'initialize') - 1
+    stop = next(i for i, op in enumerate(pattern) if op.argval == 'call_on_fit_task_begin')
+    pattern = pattern[start:stop + 1]
     window = ops[end + 1 - len(pattern):end + 1]
     if len(window) == len(pattern) and all(
             a.opname == b.opname and (b.argval == 'initialize' or a.argval == b.argval)
             for a, b in zip(window, pattern)):
-        return window[1].argval
+        return window[1].argval, routed
     return None
 
 
 @lru_cache(maxsize=8)
-def _callback_storage_fields(start, *codes):
-    pending = list(zip(codes, _callback_references()[start:start + len(codes)], strict=True))
+def _callback_storage_fields(start, *codes, routed=False):
+    pending = list(zip(codes, _callback_references(routed)[start:start + len(codes)], strict=True))
     fields = {}
     while pending:
         code, known = pending.pop()
@@ -452,7 +507,7 @@ def _callback_cleanup_matches(code, known):
     return encode_cleanup_table(result) == code.co_exceptiontable
 
 
-def _callback_event_fields(context_type):
+def _callback_event_fields(context_type, *, threaded=False, routed=False):
     begin = getattr_static(context_type, 'call_on_fit_task_begin', None)
     end = getattr_static(context_type, 'call_on_fit_task_end', None)
     propagate = getattr_static(context_type, 'propagate_callback_context', None)
@@ -469,11 +524,20 @@ def _callback_event_fields(context_type):
     if type(generator) is not FunctionType:
         return None
     functions = (begin, end, generator)
+    # Threaded fits can use either stock protocol. For serial sharing the
+    # fold contract specifies which event bodies must be present.
+    if threaded:
+        routed = '_set_callbacks' in generator.__code__.co_names
+    if routed:
+        owner = modules.get('sklearn.callback._callback_context')
+        if (type(owner) is not ModuleType or context_type is not vars(owner).get('CallbackContext')
+                or any(fn.__globals__ is not vars(owner) for fn in functions)):
+            return None
     for fn in functions:
         if any(fn.__globals__.get(key, fn.__builtins__.get(key)) is not vars(builtins)[key]
                for key in ('getattr', 'hasattr', 'list')):
             return None
-    return _callback_storage_fields(3, *(fn.__code__ for fn in functions))
+    return _callback_storage_fields(3, *(fn.__code__ for fn in functions), routed=routed)
 
 
 def _search_has_callbacks(search, stock_fit, evaluator):
@@ -482,9 +546,10 @@ def _search_has_callbacks(search, stock_fit, evaluator):
     if (evaluator[1].co_argcount == 3 and getattr_static(GridSearchCV, 'set_callbacks', _MISSING) is _MISSING
             and 'call_on_fit_task_begin' not in stock_fit.__code__.co_names):
         return False
-    name = _search_callback_initializer(stock_fit.__code__)
-    if name is None:
+    site = _search_callback_initializer(stock_fit.__code__)
+    if site is None:
         return True
+    name, routed = site
     initializer = getattr_static(search, name, None)
     if type(initializer) is not FunctionType or getattr_static(type(search), name, None) is not initializer:
         return True
@@ -501,7 +566,7 @@ def _search_has_callbacks(search, stock_fit, evaluator):
         if any(fn.__globals__.get(key, fn.__builtins__.get(key)) is not vars(builtins)[key]
                for key in ('getattr', 'hasattr')):
             return True
-    fields = _callback_storage_fields(1, *(fn.__code__ for fn in functions))
+    fields = _callback_storage_fields(1, *(fn.__code__ for fn in functions), routed=routed)
     if fields is None:
         return True
     registered, parent = fields
@@ -738,8 +803,16 @@ def _empty_hooks(self, estimator, hook_name, **kwargs):
     return result
 
 
+def _empty_indexed_hooks(self, estimator, hook_name, **kwargs):
+    result = False
+    evaluated_args = {}
+    for i, callback in enumerate(self._callbacks):
+        result |= callback(self, estimator, hook_name, evaluated_args, **kwargs)
+    return result
+
+
 @lru_cache(maxsize=8)
-def _empty_hook_dispatch(code):
+def _empty_hook_dispatch(code, routed):
     def empty_path(body):
         ops = list(get_instructions(body))
         loop = next((i for i, op in enumerate(ops) if op.opname == 'FOR_ITER'), None)
@@ -763,7 +836,7 @@ def _empty_hook_dispatch(code):
                 return path
         return None
 
-    known = _empty_hooks.__code__
+    known = _empty_indexed_hooks.__code__ if routed else _empty_hooks.__code__
     if (code.co_argcount != known.co_argcount or code.co_posonlyargcount or code.co_kwonlyargcount
             or not code.co_flags & CO_VARKEYWORDS or code.co_flags & CO_VARARGS
             or code.co_varnames[:4] != known.co_varnames[:4]):
@@ -789,8 +862,10 @@ def _fold_code_data(value):
     raise ValueError('Unrecognized fold implementation constant')
 
 
-_FOLD_INPUT_OPERATIONS = (
+_FOLD_ARRAY_OPERATIONS = (
     ('get_namespace', 'sklearn.utils._array_api'), ('device', 'sklearn.utils._array_api'),
+)
+_FOLD_INPUT_OPERATIONS = (
     ('_check_method_params', 'sklearn.utils.validation'), ('_safe_split', 'sklearn.utils.metaestimators'),
     ('_score', 'sklearn.model_selection._validation'), ('_num_samples', 'sklearn.utils.validation'),
 )
@@ -800,7 +875,12 @@ def _fold_codes(run, fold):
     # These are the direct sklearn consumers of private X, fold subsets or
     # candidate estimators in the admitted fold implementation.
     codes = [run, fold.__code__]
-    for name, provider in _FOLD_INPUT_OPERATIONS:
+    # 1.10 no longer queries the namespace and device in _fit_and_score.
+    # Pin the exact remaining consumers as part of that release's digest.
+    operations = _FOLD_INPUT_OPERATIONS
+    if vars(modules['sklearn']).get('__version__') != '1.10.0':
+        operations = _FOLD_ARRAY_OPERATIONS + operations
+    for name, provider in operations:
         operation = fold.__globals__.get(name)
         module = modules.get(provider)
         if (type(module) is not ModuleType or type(operation) is not FunctionType
@@ -832,6 +912,7 @@ _FOLD_RELEASES = frozenset({
     '6de5e671f69c0d0743ccdaf3fb7211e05ff6a2bb45c5660e7f3d58d6de652467',  # sklearn 1.7.0
     'cc02a5937e918a23c778e44a9cbd51f835da2ed4313e4f8e9390c7e2333eaacd',  # sklearn 1.8.0
     '08f457ee4a011d58a11a77664ac1872ef5f09d78bf8dafc5180c4b78febc1b4d',  # sklearn 1.9.1
+    '58c7df5ce0040ae19e2f0cffa94b5e8730304d5e7495301f739d554879a418b8',  # sklearn 1.10.0
     # CPython 3.13.15
     '912509325df319b5bf273cc8c25c8107aefcdd5d062317ea8334f6fe037f5d1c',  # sklearn 1.6.1
     '797f62b99e1aaab66c70039e651629477874643b62dcd4427f465575d0681318',  # sklearn 1.7.0
@@ -855,7 +936,7 @@ _LAST_FOLD_RELEASE = None
 def _released_fold_operations(run, fold):
     global _LAST_FOLD_RELEASE
     release = vars(modules['sklearn']).get('__version__')
-    if type(release) is not str or release not in ('1.6.1', '1.7.0', '1.8.0', '1.9.1'):
+    if type(release) is not str or release not in ('1.6.1', '1.7.0', '1.8.0', '1.9.1', '1.10.0'):
         return False
     codes = _fold_codes(run, fold)
     if codes is None:
@@ -883,10 +964,80 @@ def _ordinary_fold_defaults(function):
             or any(options.get(key, _MISSING) is not value for key, value in _FOLD_DEFAULTS.items())):
         return False
     code = function.__code__
-    if 'callback_ctx' in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]:
-        return (len(options) == len(_FOLD_DEFAULTS) + 2 and options.get('callback_ctx', _MISSING) is None
-                and options.get('caller', _MISSING) is None)
+    arguments = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+    if 'callback_ctx' in arguments:
+        names = ('callback_ctx', 'caller')
+        if 'callback_params' in arguments:
+            names += ('callback_params',)
+        return (len(options) == len(_FOLD_DEFAULTS) + len(names)
+                and all(options.get(name, _MISSING) is None for name in names))
     return len(options) == len(_FOLD_DEFAULTS)
+
+
+def _ordinary_fold_scorer(search, scorer):
+    # Search setup can replace the scorer without changing search.scoring.
+    # A custom scorer must receive the public estimator and ordinary arrays.
+    module = modules.get('sklearn.metrics._scorer')
+    if type(module) is not ModuleType:
+        return False
+    passthrough = search.scoring is None
+    name = '_PassthroughScorer' if passthrough else '_Scorer'
+    if type(scorer) is not vars(module).get(name):
+        return False
+    methods = ('__call__',) if passthrough else ('__call__', '_score')
+    for method in methods:
+        fn = getattr_static(type(scorer), method, None)
+        # 1.10 wraps the accuracy scorer's call to deprecate positional
+        # sample weights. Only follow the native wrapper's captured function.
+        validation = modules.get('sklearn.utils.validation')
+        if (not passthrough and method == '__call__' and type(fn) is FunctionType
+                and type(validation) is ModuleType and fn.__globals__ is vars(validation)):
+            if not fn.__closure__:
+                return False
+            try:
+                wrapped = fn.__closure__[fn.__code__.co_freevars.index('f')].cell_contents
+            except ValueError:
+                return False
+            if wrapped is not vars(fn).get('__wrapped__'):
+                return False
+            fn = wrapped
+        if type(fn) is not FunctionType or fn.__globals__ is not vars(module):
+            return False
+    state = vars(scorer)
+    if type(state) is not dict or any(type(key) is not str for key in state):
+        return False
+    if passthrough:
+        return (state.keys() <= {'_estimator', '_metadata_request'}
+                and state.get('_estimator') is search.estimator)
+    return (state.keys() <= {'_score_func', '_kwargs', '_sign', '_response_method', '_deprecation_msg'}
+            and state.get('_score_func') is accuracy_score and state.get('_deprecation_msg') is None
+            and type(state.get('_kwargs')) is dict and not state['_kwargs']
+            and type(state.get('_sign')) is int and state['_sign'] == 1
+            and type(state.get('_response_method')) is str and state['_response_method'] == 'predict')
+
+
+def _empty_fold_metadata(function, kwargs):
+    # With routing disabled 1.10 builds a Bunch of plain keyword dictionaries.
+    # Check what reaches the task, even if the search received no fit parameters.
+    for key in ('fit_params', 'score_params'):
+        values = kwargs.get(key)
+        if type(values) is not dict or values:
+            return False
+    params = kwargs.get('callback_params')
+    hooks = function.__globals__.get('CALLBACK_METHODS')
+    return (function.__globals__.get('Bunch') is Bunch
+            and type(hooks) is list and all(type(name) is str for name in hooks)
+            and hooks == ['on_fit_task_begin', 'on_fit_task_end']
+            and type(params) is Bunch
+            # The fold tests truth and calls .get() before dispatching hooks.
+            # A custom lookup can return metadata absent from stored entries.
+            and getattr_static(Bunch, '__getattribute__') is dict.__getattribute__
+            and getattr_static(Bunch, '__len__') is dict.__len__
+            and getattr_static(Bunch, '__bool__', _MISSING) is _MISSING
+            and getattr_static(params, 'get', None) is dict.get
+            and all(type(name) is str and type(value) is dict and not value
+                    for name, value in dict.items(params))
+            and all(name in dict.keys(params) for name in hooks))
 
 
 class _SharedCandidates:
@@ -894,6 +1045,8 @@ class _SharedCandidates:
         self.search, self.X, self.y, self.info = search, X, y, info
         self.store = None
         self.run_code = None
+        release = vars(modules['sklearn']).get('__version__')
+        self.routed = type(release) is str and release == '1.10.0'
 
     def match_dispatch(self, fit_code, bindings):
         run = getattr_static(self.search, '_run_search', None)
@@ -942,17 +1095,20 @@ class _SharedCandidates:
         if (cls is None or type(context) is not cls or type(parent) is not cls
                 or getattr_static(cls, '__getattribute__') is not object.__getattribute__
                 or getattr_static(cls, '__getattr__', _MISSING) is not _MISSING
-                or _callback_event_fields(cls) is None):
+                or _callback_event_fields(cls, routed=self.routed) is None):
             return False
         for obj in (context, parent):
             callbacks = getattr_static(obj, '_callbacks', _MISSING)
             if (type(callbacks) is not list or callbacks
+                    or self.routed and getattr_static(obj, '_callbacks_routing', _MISSING) is not None
                     or getattr_static(obj, 'source_estimator_name', _MISSING) is not None):
                 return False
         dispatcher = getattr_static(context, '_call_hooks', None)
         return (getattr_static(context, 'parent', _MISSING) is parent
                 and type(dispatcher) is FunctionType
-                and _empty_hook_dispatch(dispatcher.__code__)
+                and (not self.routed or dispatcher.__globals__.get(
+                    'enumerate', dispatcher.__builtins__.get('enumerate')) is builtins.enumerate)
+                and _empty_hook_dispatch(dispatcher.__code__, self.routed)
                 and not any(key in vars(context) for key in
                             ('call_on_fit_task_begin', 'call_on_fit_task_end', '_call_hooks',
                              'propagate_callback_context')))
@@ -965,6 +1121,8 @@ class _SharedCandidates:
                  and _ordinary_fold_defaults(function) and _released_fold_operations(self.run_code, function))
         if (not known or features is not self.X or targets is not self.y or type(estimator) is not KernMD
                 or vars(estimator).keys() != {'kernel', 'kernel_kws', 'naive_bayes'}
+                or not _ordinary_fold_scorer(self.search, kwargs.get('scorer'))
+                or self.routed and not _empty_fold_metadata(function, kwargs)
                 or context is not _MISSING and not self.quiet_context(candidate_context, context)):
             if self.store is None:
                 self.info['reason'] = 'callbacks_or_metadata' if known else 'unrecognized_fold_task'
@@ -6006,7 +6164,7 @@ def _intercept_batches(parallel, protocol, handle):
     return native
 
 
-def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False, local_objects=False, thread_templates=()):
+def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False, local_objects=False, fold_evidence=None):
     # Joblib can recompute its worker count after the splitter finishes.
     # Its serial loop never submits a batch; leave those actual inputs alone.
     saved = vars(parallel).get(protocol[0], _MISSING)
@@ -6025,9 +6183,9 @@ def _guard_serial_dispatch(parallel, protocol, search, run, *, shared=False, loc
                 if thread_guard is None:
                     from ._threaded_pipeline import FrozenFoldLocks
                     context = getattr(modules.get('sklearn.callback'), 'CallbackContext', None)
-                    callbacks = (context is not None and _callback_event_fields(context)
+                    callbacks = (context is not None and _callback_event_fields(context, threaded=True)
                                  == ('_skl_callbacks', '_parent_callback_ctx'))
-                    thread_guard = FrozenFoldLocks(callbacks, thread_templates)
+                    thread_guard = FrozenFoldLocks(callbacks, fold_evidence, search)
                 thread_guard.protect(batch)
             count += len(batch)
             return forward(batch)
@@ -6466,7 +6624,7 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
                 return parallel(tasks)
             if not process:
                 return _guard_serial_dispatch(parallel, dispatch_protocol, search, lambda: parallel(tasks),
-                                              local_objects=local_objects, thread_templates=thread_templates)
+                                              local_objects=local_objects, fold_evidence=fold_evidence)
             try:
                 results = (parallel(tasks) if saved_dispatch is None
                            else _observe_inline_folds(parallel, tasks, local_calls, local_results))
@@ -6536,16 +6694,28 @@ def _fit_process_search(search, X, y, fit_params, stock_fit, evaluator, *, defer
 
             return bind
 
+        fold_evidence = None
+
         def evaluate_candidates(candidate_params, cv, *options):
             code, globals_ = native_code, namespace
             if fold_code is not None and (process or defer_frame or check_rows or mapped_inputs or local_objects):
                 code, globals_ = fold_code, dict(namespace, _dwd_delay_fold=delayed)
+            if fold_evidence is not None:
+                globals_ = dict(globals_, clone=fold_evidence.clone)
             return FunctionType(code, globals_, closure=cells)(candidate_params, cv, *options)
 
         if not process:
             base = fit_cells.get('base_estimator')
-            thread_templates = (getattr_static(search, 'estimator', None), base.cell_contents if base is not None else None)
-            return evaluate_candidates(candidate_params, cv, *options)
+            if (base is not None and 'sklearn.frozen' in modules
+                    and type(parallel._backend) is _joblib_backend_type('ThreadingBackend')):
+                from ._threaded_pipeline import FoldCloneEvidence
+                fold_evidence = FoldCloneEvidence.for_template(base.cell_contents, namespace.get('clone'),
+                                                              transfers=parallel.n_jobs != 1)
+            try:
+                return evaluate_candidates(candidate_params, cv, *options)
+            finally:
+                if fold_evidence is not None:
+                    fold_evidence.folds.clear()
 
         # sklearn selects "cv or checked" before collecting candidates.
         # A subclass's truth test can mutate the checked splitter or raise.

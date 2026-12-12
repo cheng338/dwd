@@ -293,10 +293,12 @@ def test_generated_splitter_routes_alias_and_checks_ordinary_state(tmp_path, mon
 
 @pytest.mark.skipif(not hasattr(GridSearchCV, 'set_callbacks'), reason='sklearn callback API')
 def test_live_unrecognized_executor_declines_callback_worker_selection(opaque_executor):
+    from sklearn.callback import FitCallback
+
     rows = np.arange(8)
     configured = []
 
-    class SelectWorkers:
+    class SelectWorkers(FitCallback):
         def setup(self, estimator, context):
             estimator.n_jobs = 2
             configured.append(estimator)

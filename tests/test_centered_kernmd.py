@@ -192,6 +192,102 @@ def string_dtype():
     return np.dtypes.StringDType
 
 
+def test_variable_width_features_without_numpy_dtype_classification(string_dtype, monkeypatch):
+    # NumPy 2.4 rejects the floating-point dtype query on a StringDType.
+    # Keep exercising that combination on newer NumPy releases.
+    original = np.isdtype
+
+    def classify(dtype, kind):
+        if isinstance(dtype, string_dtype):
+            raise TypeError('StringDType is not supported by this dtype query')
+        return original(dtype, kind)
+
+    monkeypatch.setattr(np, 'isdtype', classify)
+    X = np.array([['1'], ['3']], dtype=string_dtype())
+    model = KernMD().fit(X, [0, 1])
+    rows = np.array([['1'], ['2'], ['3']], dtype=X.dtype)
+    np.testing.assert_array_equal(model.decision_function(rows, prediction_batch_size=2), [-2., 0., 2.])
+    with pytest.raises(ValueError):
+        model.decision_function(np.array([['1'], ['inf']], dtype=X.dtype), prediction_batch_size=1)
+    with pytest.raises(ValueError):
+        model.predict(np.array([['1', '2']], dtype=X.dtype))
+    with pytest.raises(ValueError):
+        KernMD().fit(X, [0., np.nan])
+
+
+@pytest.mark.parametrize('dtype', [np.float64, object, 'U4', 'S4'])
+def test_invalid_numeric_and_fixed_width_string_features_still_rejected(dtype):
+    # Ordinary numeric arrays require a finite check. Fixed-width text
+    # remains outside the accepted input types even with numeric content.
+    bad = np.array([['1'], ['3']] if dtype in ('U4', 'S4') else [[1.], [np.inf]], dtype=dtype)
+    with pytest.raises(ValueError):
+        KernMD().fit(bad, [0, 1])
+    model = KernMD().fit([[1.], [3.]], [0, 1])
+    with pytest.raises(ValueError):
+        model.decision_function(bad)
+
+
+def test_variable_width_subclass_converted_during_validation(string_dtype):
+    class ObjectView(np.ndarray):
+        @property
+        def dtype(self):
+            # sklearn converts an apparent object array before its finite check.
+            return np.dtype(object)
+
+    bad = np.array([['1'], ['nan']], dtype=string_dtype()).view(ObjectView)
+    model = KernMD().fit([[1.], [1.]], [0, 1])
+    with pytest.raises(ValueError, match='NaN'):
+        model.decision_function(bad)
+    with pytest.raises(ValueError, match='NaN'):
+        model.fit(bad, [0, 1])
+    with pytest.raises(NotFittedError):
+        model.predict([[1.]])
+
+
+@pytest.mark.parametrize('kernel', ['rbf', 'callable'])
+def test_variable_width_features_reach_kernel_evaluator(string_dtype, kernel):
+    def linear(X, Y):
+        assert X.dtype.kind == Y.dtype.kind == 'T'
+        return X.astype(float) @ Y.astype(float).T
+
+    X = np.array([['1'], ['3']], dtype=string_dtype())
+    query = np.array([['1'], ['2'], ['3']], dtype=X.dtype)
+    model = KernMD(kernel=linear if kernel == 'callable' else kernel).fit(X, [0, 1])
+    if kernel == 'callable':
+        expected = [-2., 0., 2.]
+    else:
+        numeric = KernMD(kernel=kernel).fit(X.astype(float), [0, 1])
+        expected = numeric.decision_function(query.astype(float))
+    np.testing.assert_array_equal(model.decision_function(query), expected)
+
+
+def test_variable_width_callable_keeps_ordinary_comparison_order(string_dtype):
+    def events(dtype):
+        calls = []
+
+        class Linear:
+            def __ne__(self, other):
+                calls.append(('compare', other))
+                return True
+
+            def __call__(self, X, Y):
+                calls.append(('evaluate', X.shape, Y.shape))
+                return X.astype(float) @ Y.astype(float).T
+
+        X = np.array([[1], [3]], dtype=dtype)
+        model = KernMD(kernel=Linear()).fit(X, [0, 1])
+        np.testing.assert_array_equal(model.decision_function(X), [-2., 2.])
+        return calls
+
+    assert events(string_dtype()) == events(float)
+
+
+def test_variable_width_exception_excludes_other_kernel_inputs(string_dtype):
+    X = np.array([['1'], ['3']], dtype=string_dtype())
+    assert not kernel_utils._string_features(kernel_utils.KernelClfMixin(), X, 'linear')
+    assert not kernel_utils._string_features(KernMD(kernel='precomputed'), X, 'precomputed')
+
+
 @pytest.fixture(params=['strings', 'datetime64[2ns]', 'timedelta64[3D]'])
 def converted_dtype(request):
     if request.param == 'strings':
@@ -1006,11 +1102,17 @@ def test_registered_thread_dispatch_uses_normalized_inherited_numpy_count(monkey
     model = KernMD().fit(X, np.arange(len(X)) % 2)
     monkeypatch.setitem(joblib.parallel.BACKENDS, 'threading', lambda **opts: ThreadingBackend(**opts))
     with joblib.parallel_config(backend=ThreadingBackend(), n_jobs=2):
+        # The final matrix product can round differently for 130 and 65 rows.
+        # Compare worker counts exactly at each width and check batch assembly
+        # against two independent calls with the same shape.
         expected = model.decision_function(rows)
+        expected_batched = model.decision_function(rows, prediction_batch_size=65)
+        separate = [model.decision_function(block) for block in np.split(rows, 2)]
+        np.testing.assert_array_equal(expected_batched, np.concatenate(separate))
         reference = KernMD().fit(rows, np.arange(len(rows)) % 2)
     with joblib.parallel_config(backend=ThreadingBackend(), n_jobs=np.int8(2)):
         np.testing.assert_array_equal(model.decision_function(rows), expected)
-        np.testing.assert_array_equal(model.decision_function(rows, prediction_batch_size=65), expected)
+        np.testing.assert_array_equal(model.decision_function(rows, prediction_batch_size=65), expected_batched)
         fresh = KernMD().fit(rows, np.arange(len(rows)) % 2)
         np.testing.assert_array_equal(fresh.intercept_, reference.intercept_)
 

@@ -244,9 +244,9 @@ implementation differences to an AOCL or MKL version upgrade.
 #### Paired releases, caches and saved objects
 
 Use the [matching DWD and Ensemble DWD versions](../README.md#companion-package-and-citation).
-DWD 2.0.0 rejects the
-`implementation` keyword forwarded by earlier Ensemble versions. Upgrade both
-packages before refitting an ensemble or starting a new parameter search.
+DWD rejects the `implementation` keyword forwarded by earlier Ensemble
+versions. Upgrade both packages before refitting an ensemble or starting a
+new parameter search.
 
 Preparation needs the current geometry marker; stale or absent markers cause
 rebuilding. Persistent Ensemble cache identity includes package source content,
@@ -1471,8 +1471,8 @@ described above.
 
 `rbf_computation='direct'` is an explicit option for numerical accuracy on
 `KernGDWD` and `KernGDWDCV`. It evaluates every pair directly rather than
-selecting pairs with the standard policy's conditioning trigger. The direct option is included in DWD
-1.3.11; the earlier 1.3.10 wheels do not include it.
+selecting pairs with the standard policy's conditioning trigger.
+The DWD 1.3.11 wheels support this option. The 1.3.10 wheels lack it.
 
 ```python
 model = KernGDWD(
@@ -1762,7 +1762,7 @@ lost precision. Matrices must be finite and symmetric. Spectral admission reject
 eigenvalues that are materially negative relative to the spectrum's own scale,
 as detailed below. The initial quadratic-form guard covers both native and
 explicit coefficients. If the ordinary length-n bound is overconservative,
-1.2.1 uses bounded-memory compensated accumulation to check the same represented
+DWD uses bounded-memory compensated accumulation to check the same represented
 quadratic. Acceptance includes the actual observed quadratic's discrepancy from
 the compensated result plus a forward-error bound for products, summation and
 gradual underflow. The precision threshold is unchanged. The optimizer reuses
@@ -1894,7 +1894,7 @@ trying another correction after two discarded trials whose original states passe
 accurate assessment. The same acceptance checks apply. The rules for restart
 proposals, objective-descent checks and restart decisions are unchanged. This order
 can change finite-iteration results. The original 1.3.9 feature supported only
-unaccelerated fits; version 1.3.14 adds the restart combination. See the
+unaccelerated fits. Version 1.3.14 added support for restarts. See the
 [original feature scope](candidate_changes.md) and the
 [restart validation](../VALIDATION.md#version-1314-development-validation).
 New estimators default to `'auto'`, selecting adaptive ordering only for

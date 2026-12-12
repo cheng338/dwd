@@ -228,8 +228,8 @@ not change the numerical acceptance rules.
 
 ## Optional residual profiling
 
-Version 1.3.13 provides an opt-in context for diagnosing which guarded native
-residual route is used:
+Use the `residual_profile()` context manager to see which guarded native
+residual route a fit uses.
 
 ```python
 from joblib import parallel_config

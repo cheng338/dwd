@@ -24,10 +24,20 @@ from sklearn.model_selection import GridSearchCV, KFold, LeaveOneGroupOut
 from dwd.model_selection import fit_shared_fold_search
 
 
+if hasattr(GridSearchCV, 'set_callbacks'):
+    from sklearn import callback as _callbacks
+
+    FitCallback = _callbacks.FitCallback
+    # In sklearn 1.9 max_propagation_depth alone satisfies the protocol.
+    _AutoPropagation = getattr(_callbacks, 'AutoPropagatedCallbackMixin', object)
+else:
+    FitCallback = _AutoPropagation = object
+
+
 pytestmark = pytest.mark.usefixtures("search_parent_native_thread")
 
 
-class _PickleAtSetup:
+class _PickleAtSetup(FitCallback):
     def setup(self, estimator, context):
         try:
             restored = pickle.loads(pickle.dumps(estimator))
@@ -609,7 +619,7 @@ _callback_api = pytest.mark.skipif(not hasattr(GridSearchCV, 'set_callbacks'),
                                    reason='sklearn callback API')
 
 
-class _Callback:
+class _Callback(FitCallback):
     def setup(self, estimator, context):
         pass
 
@@ -1770,7 +1780,7 @@ def test_setup_pickle_with_attribute_cycle():
         assert callback.root_begins == 1 and search.state_alias is vars(search)
 
 
-class _PropagatedPickle(_PickleCycle):
+class _PropagatedPickle(_PickleCycle, _AutoPropagation):
     max_propagation_depth = 1
 
     def setup(self, estimator, context):
@@ -1946,7 +1956,7 @@ def test_callback_checks_stored_outer_before_setup(monkeypatch):
     cv = _simulated_object_mapping(pairs)
     monkeypatch.setattr(selection, 'mmap', (selection.mmap, _HeapMapping))
     callback = _Callback()
-    callback.setup = lambda *args, **kwargs: pytest.fail('unchecked stored object reached callback setup')
+    callback.setup = lambda estimator, context: pytest.fail('unchecked stored object reached callback setup')
     search = GridSearchCV(DummyClassifier(), {}, cv=cv, n_jobs=2).set_callbacks(callback)
     with parallel_config(backend='loky', inner_max_num_threads=1):
         with pytest.raises(ValueError, match='file-backed object arrays'):

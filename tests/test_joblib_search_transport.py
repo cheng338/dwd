@@ -21,6 +21,12 @@ from dwd.kern_md import KernMD
 from dwd.model_selection import _parallel_search_input, fit_shared_fold_search
 
 
+if hasattr(GridSearchCV, 'set_callbacks'):
+    from sklearn.callback import FitCallback
+else:
+    FitCallback = object
+
+
 pytestmark = pytest.mark.usefixtures("search_parent_native_thread")
 
 
@@ -475,7 +481,7 @@ def test_multimetric_refit_exposes_public_parameters_during_fit(tmp_path, kind):
         assert search.cv is cv and search.refit is choose
         return 1
 
-    class Audit:
+    class Audit(FitCallback):
         def setup(self, estimator, context):
             params = estimator.get_params(deep=False)
             names.append(params['refit'].__name__)

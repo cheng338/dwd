@@ -30,7 +30,8 @@ class KernMD(KernelClfMixin, BaseEstimator):
     @fit_with_cleanup
     def fit(self, X, y):
         _validate_feature_schema(self, X, reset=True)
-        X, y = check_real_X_y(X, y, dtype='numeric')
+        X, y = check_real_X_y(X, y, dtype='numeric',
+                              ensure_all_finite=not kernel_utils._string_features(self, X, self.kernel))
         # A precomputed predictor needs only a shape-stable view. Other fits
         # own their training features, including those used for exact recovery.
         basis = X.view() if self.kernel == 'precomputed' else X.copy(order='K')

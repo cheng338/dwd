@@ -16,6 +16,12 @@ import dwd.model_selection as selection
 from test_reversed_mapped_search import _HeapMapping, _ParentOnlyParallel, _simulated_object_mapping
 
 
+if hasattr(GridSearchCV, 'set_callbacks'):
+    from sklearn.callback import FitCallback
+else:
+    FitCallback = object
+
+
 Fold = namedtuple('Fold', ['train', 'test'])
 
 
@@ -241,7 +247,7 @@ def test_original_wrapper_after_public_replacement(tmp_path):
     np.testing.assert_array_equal(np.load(tmp_path / 'indices.npy'), even)
 
 
-class _SelectWeightedWrapper:
+class _SelectWeightedWrapper(FitCallback):
     def __init__(self, when):
         self.when = when
 

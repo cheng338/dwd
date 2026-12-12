@@ -30,6 +30,16 @@ from dwd import model_selection as selection
 from dwd.kern_md import KernMD
 
 
+if hasattr(GridSearchCV, 'set_callbacks'):
+    from sklearn import callback as _callbacks
+
+    FitCallback = _callbacks.FitCallback
+    # In sklearn 1.9 max_propagation_depth alone satisfies the protocol.
+    _AutoPropagation = getattr(_callbacks, 'AutoPropagatedCallbackMixin', object)
+else:
+    FitCallback = _AutoPropagation = object
+
+
 @pytest.mark.parametrize('state', ['routing', 'record', 'annotated', 'private-request', 'private-record',
                                    'private-class-field', 'custom-reduction', 'registered-reduction'])
 def test_splitter_group_alias_and_configuration(tmp_path, monkeypatch, state):
@@ -1097,7 +1107,7 @@ def test_private_fit_delegate_with_incremental_validation_keeps_backend_guard(mo
     assert grid.best_params_ == {'constant': 1}
 
 
-class _RecordLifecycle:
+class _RecordLifecycle(FitCallback):
     def __init__(self):
         self.events = []
 
@@ -1333,7 +1343,8 @@ def _move_callback_fields(monkeypatch, callbacks, *names, writers_only=False):
 
     context = callbacks.CallbackContext
     mixin = callbacks.CallbackSupportMixin
-    methods = [mixin.set_callbacks, unwrap(context.propagate_callback_context)]
+    writer = getattr(mixin, '_set_callbacks', mixin.set_callbacks)
+    methods = [writer, unwrap(context.propagate_callback_context)]
     if not writers_only:
         methods.extend([mixin._init_callback_context, context._from_estimator.__func__])
     # The native clone also copies directly registered callbacks in the
@@ -1399,10 +1410,12 @@ def _external_callback_registry(monkeypatch, callbacks):
     monkeypatch.setattr(mixin, '_init_callback_context', init_context)
 
 
-def _hold_callbacks_until_routing(monkeypatch):
+def _hold_callbacks_until_scorer_setup(monkeypatch):
     support = pytest.importorskip('sklearn.callback._callback_support')
     manage = support.callback_management_context
-    route = GridSearchCV._get_routed_params_for_fit
+    # Scorers are selected before the root context captures callbacks in
+    # both sklearn 1.9 and 1.10. Metadata routing moved after it in 1.10.
+    get_scorers = GridSearchCV._get_scorers
     pending = WeakKeyDictionary()
 
     @contextmanager
@@ -1416,17 +1429,17 @@ def _hold_callbacks_until_routing(monkeypatch):
             if estimator in pending:
                 estimator._skl_callbacks = pending.pop(estimator)
 
-    def restore_callbacks(search, params):
-        routed = route(search, params)
+    def restore_callbacks(search):
+        result = get_scorers(search)
         if search in pending:
             search._skl_callbacks = pending.pop(search)
-        return routed
+        return result
 
     monkeypatch.setattr(support, 'callback_management_context', manage_fit)
-    monkeypatch.setattr(GridSearchCV, '_get_routed_params_for_fit', restore_callbacks)
+    monkeypatch.setattr(GridSearchCV, '_get_scorers', restore_callbacks)
 
 
-class _ObserveSearch:
+class _ObserveSearch(FitCallback):
     def __init__(self, constructor, X):
         self.constructor = constructor
         self.X = X
@@ -1449,7 +1462,7 @@ class _ObserveSearch:
         pass
 
 
-class _PropagatedObserver(_ObserveSearch):
+class _PropagatedObserver(_ObserveSearch, _AutoPropagation):
     max_propagation_depth = 1
 
 
@@ -1486,7 +1499,7 @@ def test_registered_and_cleared_callbacks_on_reused_search(monkeypatch, callback
     elif layout == 'staged':
         _stage_callback_fields(monkeypatch, callback_api, '_skl_callbacks')
     elif layout == 'routed':
-        _hold_callbacks_until_routing(monkeypatch)
+        _hold_callbacks_until_scorer_setup(monkeypatch)
     with parallel_config(backend='loky', inner_max_num_threads=1):
         for fit in (GridSearchCV.fit, selection.fit_shared_fold_search):
             X, y, grid = _callback_search(jobs)
@@ -1558,7 +1571,7 @@ def test_renamed_callback_storage_passes_original_features(monkeypatch, callback
     if layout == 'staged':
         _stage_callback_fields(monkeypatch, callback_api, '_skl_callbacks')
     elif layout == 'routed':
-        _hold_callbacks_until_routing(monkeypatch)
+        _hold_callbacks_until_scorer_setup(monkeypatch)
     else:
         _move_callback_fields(monkeypatch, callback_api, '_skl_callbacks')
 
@@ -1586,7 +1599,7 @@ def test_late_callback_observes_native_fit_and_refit(monkeypatch, callback_api, 
     # upstream provider to install while the particular public fit is underway.
     waiting = WeakKeyDictionary()
     if timing == 'validation-and-routing':
-        _hold_callbacks_until_routing(monkeypatch)
+        _hold_callbacks_until_scorer_setup(monkeypatch)
         validate = base.BaseEstimator._validate_params
 
         def register_during_validation(estimator):
@@ -1662,13 +1675,13 @@ def test_registered_callback_activated_inside_fold(monkeypatch, callback_api, ta
     from sklearn.model_selection import _search, _validation
 
     waiting, delayed = {}, {}
-    route = GridSearchCV._get_routed_params_for_fit
+    get_scorers = GridSearchCV._get_scorers
     run = GridSearchCV._run_search
     task = _validation._fit_and_score
     assert task is _search._fit_and_score
 
-    def register(search, params):
-        result = route(search, params)
+    def register(search):
+        result = get_scorers(search)
         if search in waiting:
             search.set_callbacks(waiting.pop(search))
         return result
@@ -1704,7 +1717,7 @@ def test_registered_callback_activated_inside_fold(monkeypatch, callback_api, ta
                      '<sklearn fold callback activation>', 'exec'), namespace)
         activate = namespace[task.__name__]
 
-    monkeypatch.setattr(GridSearchCV, '_get_routed_params_for_fit', register)
+    monkeypatch.setattr(GridSearchCV, '_get_scorers', register)
     monkeypatch.setattr(GridSearchCV, '_run_search', run_search)
     monkeypatch.setattr(_search, '_fit_and_score', activate)
     monkeypatch.setattr(_validation, '_fit_and_score', activate)
@@ -1736,6 +1749,84 @@ def test_registered_callback_activated_inside_fold(monkeypatch, callback_api, ta
         folds = [(np.ndarray, X[train].tolist()) for train, _ in grid.cv]
         assert observer.folds == {'empty': [], 'observe': folds, 'interrupt': folds[:1]}[action]
         assert grid.estimator is observer.constructor
+
+
+@pytest.mark.usefixtures('numerical_search_parent')
+@pytest.mark.parametrize('change', ['callback-default', 'metadata', 'metadata-get', 'fit-mapping',
+                                    'score-weights', 'enumerate', 'hook-list', 'bunch'])
+def test_changed_callback_inputs_keep_serial_folds_public(monkeypatch, callback_api, change):
+    from sklearn.model_selection import _validation
+
+    fold = _validation._fit_and_score
+    if 'callback_params' not in fold.__kwdefaults__:
+        pytest.skip('This sklearn version does not route callback metadata to folds')
+    X, y, search = _callback_search(1)
+    original = search.estimator
+    if change == 'callback-default':
+        monkeypatch.setitem(fold.__kwdefaults__, 'callback_params', {})
+    elif change in ('metadata', 'metadata-get', 'fit-mapping', 'score-weights'):
+        route = GridSearchCV._get_routed_params_for_fit
+
+        def add_metadata(self, params):
+            routed = route(self, params)
+            weights = np.ones(len(X))
+            if change == 'fit-mapping':
+                routed.estimator.fit = OrderedDict()
+            elif change == 'score-weights':
+                routed.scorer.score['sample_weight'] = weights
+            elif change == 'metadata':
+                routed.callback.on_fit_task_begin['sample_weight'] = weights
+            else:
+                # _fit_and_score looks up both hooks via get, even when
+                # every dictionary visible in the stored mapping is empty.
+                vars(routed.callback)['get'] = lambda name: {'sample_weight': weights}
+            return routed
+
+        monkeypatch.setattr(GridSearchCV, '_get_routed_params_for_fit', add_metadata)
+    elif change == 'enumerate':
+        dispatch = callback_api.CallbackContext._call_hooks
+        monkeypatch.setitem(dispatch.__globals__, 'enumerate', lambda values: enumerate(values))
+    elif change == 'hook-list':
+        monkeypatch.setattr(_validation, 'CALLBACK_METHODS', tuple(_validation.CALLBACK_METHODS))
+    else:
+        class Replacement(_validation.Bunch):
+            pass
+
+        monkeypatch.setattr(_validation, 'Bunch', Replacement)
+    assert selection.fit_shared_fold_search(search, X, y) is search
+    assert search.shared_fold_info['route'] == 'stock'
+    assert search.shared_fold_info['completed']
+    assert search.estimator is original
+    _assert_callback_refit(search, X, y, 'linear')
+
+
+@pytest.mark.usefixtures('numerical_search_parent')
+@pytest.mark.parametrize('scoring', [None, 'accuracy', 'altered-accuracy'])
+def test_serial_fold_checks_the_scorer_selected_by_sklearn(monkeypatch, scoring):
+    from sklearn.metrics import get_scorer
+
+    if not hasattr(GridSearchCV, '_get_scorers'):
+        pytest.skip('This sklearn release builds scorers directly in fit')
+
+    def public_inputs(estimator, X, y):
+        return float(type(estimator) is KernMD and type(X) is np.ndarray)
+
+    # The public setting still looks eligible, but the actual job contains a
+    # scorer that can observe both the estimator and the held-out rows.
+    if scoring == 'altered-accuracy':
+        scoring = 'accuracy'
+        scorer = get_scorer(scoring)
+        scorer._score = lambda caller, estimator, X, y, **kwargs: public_inputs(estimator, X, y)
+    else:
+        scorer = public_inputs
+    monkeypatch.setattr(GridSearchCV, '_get_scorers', lambda self: (scorer, 'score'))
+    for fit in (GridSearchCV.fit, selection.fit_shared_fold_search):
+        X, y, search = _callback_search(1)
+        search.set_params(scoring=scoring)
+        assert fit(search, X, y) is search
+        for key in ('split0_test_score', 'split1_test_score', 'mean_test_score'):
+            np.testing.assert_array_equal(search.cv_results_[key], [1.])
+    assert search.shared_fold_info['route'] == 'stock'
 
 
 @pytest.mark.parametrize('change', ['new-release', 'score-rows'])
@@ -2280,7 +2371,7 @@ def test_explicit_custom_fit_receives_original_inputs(tmp_path, override):
 
 @pytest.mark.skipif(not hasattr(GridSearchCV, 'set_callbacks'), reason='sklearn callback API')
 def test_wrapped_serial_search_with_callback_selecting_mapped_folds(tmp_path, wrapped_fit):
-    class SelectProcessWorkers:
+    class SelectProcessWorkers(FitCallback):
         def setup(self, estimator, context):
             estimator.n_jobs = 2
             estimator.cv = [(rows[::2], selected)]
@@ -2422,7 +2513,7 @@ def test_relocated_records_keep_private_rows(tmp_path, monkeypatch, moved_record
             pytest.skip('sklearn callback API')
         grid.n_jobs, grid.cv = 1, 2
 
-        class SelectChecked:
+        class SelectChecked(FitCallback):
             def setup(self, estimator, context):
                 estimator.n_jobs, estimator.cv = 2, cv
 

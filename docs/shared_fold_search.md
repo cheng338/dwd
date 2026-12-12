@@ -68,10 +68,18 @@ These include pipelines, custom estimators, custom scorers,
 callable or precomputed kernels, parallel searches, automatic fold generators,
 custom array types, float32 features, callbacks, enabled Array API dispatch or
 metadata routing, and fit parameters passed to the helper.
-Scikit-learn validates the search parameters and applies its scoring-error policy.
+Scikit-learn validates the search parameters and applies its `error_score`
+policy to ordinary scoring failures. If the threaded helper refuses a
+potential change to a shared frozen predictor, the search stops even when
+`error_score` is numeric.
 The helper raises `TypeError` for objects other than `GridSearchCV` instances.
 
-Fold sharing has been checked with scikit-learn 1.6.1, 1.7.0, 1.8.0 and 1.9.1.
+Fold sharing has been checked with scikit-learn 1.6.1, 1.7.0, 1.8.0 and 1.9.1,
+and with scikit-learn 1.10.0 on CPython 3.12. On 1.10.0 the helper also
+checks the callback metadata passed to each fold. Only empty callback
+parameters are eligible for sharing. The helper checks that the fold will
+use the expected estimator score or accuracy scorer even when the public
+search configuration has not changed.
 On another release, DWD passes the public estimator and arrays to ordinary fold
 jobs. It also takes that route on a listed release if it cannot recognize the
 code that dispatches, splits or scores the folds. A dependency upgrade can
@@ -88,24 +96,62 @@ transport.
 
 ## Threaded searches with prefit pipeline steps
 
-Scikit-learn 1.9.1 can raise an `AttributeError` involving
-`_parent_callback_ctx` when two threaded folds fit the same `FrozenEstimator`
-step. With a numeric `error_score`, the failed fold can receive that score even
-when the refitted model predicts correctly.
+With scikit-learn 1.9.1 and 1.10.0, two threaded folds of an ordinary
+`GridSearchCV` can interfere when they fit the same `FrozenEstimator`, even
+without registered callbacks. With `error_score="raise"`, the fit can raise an
+`AttributeError` involving `_parent_callback_ctx`. With the default
+`error_score=np.nan`, a failed fold can change which candidate wins.
 
-For stock joblib threading, the helper coordinates access to a shared frozen
-step during one candidate evaluation. On the recognized sklearn pipeline path,
+With stock joblib threading and scikit-learn's native fold evaluator, the
+helper coordinates access to a shared frozen step during one candidate
+evaluation. On the recognized sklearn pipeline path,
 other preprocessing and fold scoring can run concurrently. Registered callbacks
 see sklearn's original estimator and callback context. A pipeline using a
-memory cache, an unfamiliar pipeline initializer, or a stock meta-estimator
-wrapping a pipeline can require synchronization of that enclosing fit.
-The helper follows standard named estimator and transformer lists, including
-NumPy string names. It also follows directly stored estimator arguments on
-classes using the standard scikit-learn parameter accessors. Subclasses can
-inherit these behaviors. Applications manage synchronization for estimators
-hidden behind custom iterators, properties or internally started threads. Run independent
-searches one at a time when they share a frozen wrapper or a mutable
-callback-aware fitted predictor.
+memory cache or an unfamiliar initializer can require coordination of the
+enclosing fit. This also applies when a meta-estimator fits a frozen pipeline
+synchronously from a declared collection, such as a voter's list of estimators.
+The helper follows stored estimator parameters, Python collections, function
+defaults and closures, and supported NumPy array and iterator storage. A
+Python transformer that implements `get_params` can store an inner search
+in a constructor parameter. A callable column selector can hold one in a
+function default. The helper can follow a `weakref.ref` to its live target. If it
+encounters a `weakref.proxy` retained by the callable, it raises `ValueError`
+because the proxy hides its target. This also applies to a read-only proxy.
+Pass the target directly, store a `weakref.ref`, or use one outer worker.
+
+An application callable can also hold an opaque native object, such as an I/O
+stream. The application must coordinate a model it obtains through hidden
+native state, external storage, or a runtime lookup. This includes a custom
+`get_params` that selects a model from a registry or computes an attribute
+name at runtime. The helper inspects stored parameters and Python accessor
+state without calling application getters. When scikit-learn uses its standard
+clone, the helper can also inspect the parameters that clone already received.
+A later call to a custom getter can still return a different value. If two
+candidates obtain the same predictor through an external lookup, changing it
+can alter another candidate's score and select the wrong winner, even with
+sequential dispatch.
+Pass the model as an explicit estimator parameter to make it visible to the
+helper, and use a separate frozen wrapper for each candidate.
+
+An inner `GridSearchCV(n_jobs=1)` can select a frozen step from its own
+grid. Use one inner worker when outer folds share such a step. The outer
+workers coordinate their inner fits for the frozen steps in the stored
+choices. For a randomized inner search, those choices include candidates
+the search might never sample. If an inner distribution selects a pipeline
+step, an estimator, or a collection of estimators, provide the possible
+models as a finite list or use one outer worker. Scikit-learn still draws
+ordinary numeric parameters such as a tree's `max_depth` or a ridge
+classifier's `alpha`. A custom estimator may interpret a parameter
+differently from its base class. When the helper cannot establish how it
+uses a sampled value, supply a finite list or use one outer worker.
+An inner search can also copy a selected callable and its arguments before
+fitting. If a constructor, clone, copy hook or parameter mapping prevents
+the helper from checking the next inner fit, use one outer worker.
+For example, when a Python transformer holds another search, an
+application-defined `set_params` can redirect even a scalar setting to that
+search. Configure the transformer before starting the threaded search, or
+use scikit-learn's native parameter methods so the helper can follow the grid.
+Application code also coordinates independent searches and threads it starts.
 
 To compare prefit predictors, put one frozen wrapper per candidate in the
 parameter grid. The example uses two fitted predictors, `model_a` and `model_b`.
@@ -126,24 +172,279 @@ with parallel_config(backend="threading"):
     fit_shared_fold_search(search, X, y)
 ```
 
-A nested setting such as `classifier__estimator` writes into the frozen
-wrapper shared by all its clones. The threaded helper rejects that mutation
-when the native fold clone retains the target wrapper, including a subclass
-that inherits its clone method. The helper checks each submitted fold's
-own estimator clone and current candidate settings after the splitter runs.
-Earlier candidates can finish fitting and scoring before a later fold
-reveals a shared setter target. If a grid-selected step container or estimator has
-its own copy behavior, the worker checks the object returned by scikit-learn's
-ordinary parameter clone before the setter runs. A copy can select a frozen
-wrapper from another declared part of the input. The helper checks the actual
-setter target against those original objects. Independently copied wrappers
-can receive their own candidate settings. A custom clone that supplies an
-externally held object must ensure that each fold can update it independently.
-The helper detects repeated use of that object before a second fold sets it.
-The first native clone or setter may already have had side effects.
-Use ordinary string names and keys
-when a custom name prevents the helper from identifying the setter. Whole-step replacement keeps each
-candidate's predictor separate. Use `n_jobs=1` for sequential setter behavior.
+Setting `estimator` on a bare frozen wrapper, or `classifier__estimator`
+on a pipeline, changes the predictor inside the target wrapper. Another
+candidate's scorer may still hold that wrapper. Its score can then change
+even if the two folds run one after the other.
+
+During threaded fold evaluation, the helper permits this setter only when
+it can verify that the cloning and parameter routing used by scikit-learn
+created the target wrapper for that fold. One supported example is a stock
+pipeline containing a frozen subclass whose only override is
+`__sklearn_clone__` returning `type(self)(self.estimator)`. The rule also
+applies to setters in a nested search's candidate fits and winner refit.
+For example, a transformer's `get_params` can retain two functions and use a
+flag to return one. If one of the functions runs a nested search that sets
+`estimator` on a shared wrapper, the helper must be able to rule out that
+choice before permitting the read-only fit. Otherwise it raises `ValueError`,
+even when the flag currently selects the reader. A later fit or refit can call
+the getter again. To keep two workers, select the function before constructing
+the transformer, store it as an ordinary parameter such as `self.func`, and
+have `fit` call that function.
+
+The same ownership check applies when a `FunctionTransformer` receives a
+callable in `kw_args` or `inv_kw_args`. Suppose `kw_args={"arg": callback}`
+and `callback` can run a nested grid that sets `classifier__estimator`. If
+the transformer can call `arg` and the helper cannot verify ownership of the target wrapper,
+the threaded search raises `ValueError` before that assignment. The writer
+can also be a method on a supplied object, with the nested search stored in
+its defaults or closure. If application code might invoke that method, the
+helper checks its setter even when a particular fold would ignore it.
+
+A simple function such as `def transform(X, *, arg): return X` ignores the argument. Its search
+can run when the helper can verify that no other consumer can use `arg`.
+For example, a custom scorer that receives the fitted pipeline can still read
+that transformer's `kw_args`. A metric created with `make_scorer` can also
+receive a transformer through the metric's own keyword arguments.
+With `scoring="accuracy"`, a custom classifier can invoke a stored transformer
+from its `predict` method. For a frozen target regressor, prediction can
+run the fitted target transformer's `inverse_transform`. The helper
+checks the function and arguments selected for the candidate, including
+whole-step replacements. A callable
+`refit` receives the original grid values in `cv_results_["params"]`. If
+the grid sets `choose__kw_args`, the refit callback can call a provider from
+that dictionary even when the fitted step ignored it.
+To keep a read-only search threaded, omit an unused writer from `kw_args`.
+To compare predictors inside the callback, put a separate frozen step for
+each candidate in the inner grid, as shown above. Running the shared setter
+with one worker can still change another candidate's score.
+
+If a custom clone hands off a wrapper from an application pool, the helper
+raises `ValueError` before the uncertain setter runs, even if the
+application reserved that wrapper for one fold. A custom factory that
+allocates a fresh wrapper can also raise if the helper cannot verify
+the allocation. The example above keeps threaded
+comparison available for both cases. Use `n_jobs=1` when the search
+requires scikit-learn's sequential setter behavior.
+
+A scorer or registered fit callback can hold a second search independently of
+the pipeline. For example, `make_scorer(gain, benchmark=inner)` can fit a
+benchmark to compute each candidate's gain over a baseline. If its grid sets
+`step__estimator` on a shared frozen wrapper, the baseline can change the
+next candidate's predictor. This can change the winner even with
+`inner.n_jobs=1` and sequential submission of outer folds.
+
+During threaded fold evaluation, DWD checks identifiable native assignments
+in searches supplied through scorer arguments, registered fold callbacks,
+and callable refit selectors of a synchronous inner search. This includes
+a search used as an estimator in the outer grid. Its selector can edit
+the winning parameter row before scikit-learn refits the selected model.
+A selector can even access the table through an alias of `locals()`.
+If a selector uses the result of another call in an intermediate
+expression, DWD can require the same check even when the table is never
+read in practice. A constant index or a verified mean-score argmax
+avoids this uncertainty.
+Reading a callback property can also run a fit, even if the callback
+discards the result. A callback can receive a benchmark through its
+fold data, routed metadata, or a default argument. For registered outer-fold task callbacks, the helper checks the
+arguments scikit-learn actually delivers. If one callback declines sample
+weights, its default still applies when another callback requests them.
+A benchmark can also occur in a tuple passed to a prediction helper or
+in the stored annotations of a supplied function. The check inspects
+existing annotation values without evaluating annotation expressions.
+On Python 3.11, the standard type subscription function retains the
+interpreter's annotation history. DWD treats that history as an external
+registry when inspecting the function's closure.
+Scikit-learn can run application code while deciding how far to propagate
+a callback or whether to pass it sample weights. The fold check covers
+those decisions as well as the resulting task hooks.
+When a child estimator manages its own callbacks, DWD can check its
+possible inputs before the child starts. Passing a benchmark through a
+weight to a custom callback can require live monitoring in that case.
+With manual routing, an unweighted native search can skip its callback's
+weight decision. A pipeline can send weights to just its final step, and
+a cached transformer can skip fitting altogether on a cache hit. Conversely,
+`LogisticRegression(class_weight="balanced")` can supply callback weights
+even when the caller omits `sample_weight`.
+
+Registered outer-fold callbacks require a recognized scikit-learn dispatcher.
+The native implementations in scikit-learn 1.9.1 and 1.10.0 have been tested.
+If DWD cannot verify callback delivery with the installed implementation, a
+threaded search with registrations raises a callback-dispatch error. Explicit
+`n_jobs=1` uses native dispatch.
+
+A verified predict-only benchmark uses its fitted winner. A scorer can
+call a saved native `benchmark.predict` method directly, including through
+`functools.partial`. For a fitted pipeline, a scorer can also use
+`partial(benchmark.best_estimator_.predict, X=features)` locally.
+An unused argument can pass
+when DWD can establish that it stays unused. If a callback retains a search
+with a possible assignment and DWD cannot establish that the callback only
+reads, the helper raises before that assignment. For read-only comparisons,
+a scorer can take the fitted predictor directly. For fits that compare
+prefit predictors, supply a separate frozen step for each candidate.
+
+A callback can save a benchmark's bound `fit` method, including in a
+`functools.partial`, then change its grid or refit selector. That method
+still fits the same search. Changing a fitted benchmark's grid also leaves
+its earlier `best_estimator_` and `cv_results_["params"]` available.
+A scorer or callback that builds a new search from those values, a supplied
+pipeline or a supplied frozen step can still share the original predictor.
+The check follows retained wrappers inside fitted models, including a
+pipeline inside another frozen step. For example, a callback can take a
+pipeline from the previous winner and pass it to a search constructor
+stored in a table. A bound refit method can also select a previous winner
+from its own instance or class. The new grid should replace the whole step
+to avoid writing through the retained wrapper.
+
+With multiple metrics, a scorer can pass a model to another through a
+shared dictionary or a variable in an enclosing function. Even a saved
+prediction method retains its fitted model. Calling the method immediately
+still leaves the saved reference available to another metric. The helper
+checks for these transfers before the first metric runs. Keep a method
+used only for prediction local to the scorer. If a second metric needs to
+fit a benchmark, give it an independent step to replace.
+Two metrics that call the same function can receive the estimator in
+different positions when one uses a partial. The helper checks each
+binding separately. A partial can also supply rows to a fitted predictor.
+Both a partial and a `make_scorer` keyword can supply metadata to a
+fitted scorer. If those inputs contain a benchmark, the
+helper may need to check its assignments even for a call to `score`.
+For a recognized scikit-learn scorer, the check follows metadata requests
+and aliases. A saved search routes keywords using its current `scoring`
+setting and calls the fitted metric. When the search uses multiple metrics,
+the selected scorer can receive the original keyword name. The search
+binds `X` and `y` separately before routing. A keyword that the scorer
+demonstrably discards does not by itself prevent threaded scoring.
+
+With scikit-learn's `enable_metadata_routing=True`, an inner search can
+receive scoring metadata during its own fit, even
+when the outer search scores predictions with a different metric. The
+helper checks the training inputs supplied to the inner search separately
+from the outer fold's test inputs. For example, a comparison requested
+by one metric is checked under that metric's parameter name during
+cross-validation. When a fitted multimetric search calls its selected
+metric directly, the check uses the source name instead. This also
+applies to metrics in an `OrderedDict` or `defaultdict` and to NumPy
+strings used as metric names or refit selectors. A collection built with
+`check_scoring` retains the same distinction between inner and held-out
+scoring. During cross-validation, scikit-learn calls a callable dictionary
+as a scorer. If it returns multiple scores, the fitted search can call
+the entry selected by `refit` on held-out data. That entry receives the
+argument names requested by the callable dictionary. For example, if
+the scorer requests `baseline='ref'`, the entry receives `baseline`.
+A NumPy string alias such as `np.str_('ref')` has the same meaning.
+The helper checks both calls when that selection is possible, including
+when no extra score arguments are supplied.
+
+A pipeline can route scoring inputs to intermediate transformations,
+including branches of a native `FeatureUnion` and the `remainder` of a
+`ColumnTransformer`. Subclasses that inherit the standard routing and
+response methods can carry descriptive attributes. The same routing
+applies when a metric uses a saved fitted search's `score` method.
+A fitted search that delegates scoring to its winning estimator still
+passes the target to that estimator after a change to the search's
+`scoring` setting.
+
+A synchronous call to scikit-learn's `cross_validate`, `cross_val_score` or
+`cross_val_predict` can also fit that benchmark. The check covers split
+preparation, including later splits that joblib prepares on a completion
+thread. It follows tasks submitted by scikit-learn to the native threading
+backend, including a fit inside `VotingClassifier.fit_transform`. A reference
+to a search class in a type test alone requires no special handling. A check
+such as `hasattr(reference, "classes_")` can run a property that fits a
+model. Even `reference.predict(X)` can query a reconfigured search's
+current estimator for tags before calling its previous winner. The
+helper checks those application hooks as well. Calling the fitted
+winner's own `predict` skips the search's tag lookup. A cached Python
+tag method can still run on a cache miss. For local imports, the helper
+can inspect named functions in already loaded modules. Code loaded for
+the first time by a hook is a runtime lookup. Pass the function to the
+scorer explicitly to make it available for inspection.
+When the helper cannot identify the receiver of a fit, it can
+conservatively protect a supplied model that the hook passes on.
+
+On Python 3.11, when DWD identifies a possible
+write to such a wrapper, it must establish that the intended assignment is safe
+before calling the scorer or callback. Otherwise the threaded fit raises
+`ValueError`, including when the callback would have chosen a harmless
+whole-step replacement. This rule also applies when debugging and profiling
+are turned off. For example, a custom predictor's `predict` method can itself
+fit a second search. A fixed initial grid alone does not establish which
+wrapper that fit will update. A verified prediction-only comparison or
+independently owned replacement can run with multiple workers.
+
+The threaded helper leaves installed debuggers and profilers active.
+For a pipeline that needs coordinated fitting, it can run a private copy
+of a recognized scikit-learn function body. A profiler that counts only
+the original `Pipeline.fit.__wrapped__.__code__` can consequently miss
+these calls. A profiler can count the public fit wrapper for pipeline
+instances. A source-line breakpoint can also observe the adapted code.
+
+Scikit-learn can inspect a callable task hook's signature and look it up
+in a cache before calling the hook. Keep signature properties and cache
+key operations free of model fits. Python can also hash the hook's class
+during inspection. If a custom metaclass can start a search in its hash
+or equality method, the threaded helper can refuse before inspecting the
+instance.
+
+Callback logs can affect this check. Appending a callback object to a shared
+list can expose the benchmark it holds to another hook. A log of event names
+or numeric identifiers avoids publishing that reference.
+
+A scorer can also reach a benchmark through the fitted estimator it receives.
+For example, an accuracy scorer can call a pipeline's `predict`, which runs a
+transformer that fits the benchmark. A newly fitted classifier's `predict`
+can also hold the benchmark in a default argument. When the classifier
+uses a transformer from a constructor parameter, the check follows the
+replacement selected by the inner grid, including changes to the
+transformer's own parameters. With `scoring=None`, the standard classifier
+and regressor mixins call `predict(X)` inside `score`. If a custom score
+method has a default target, omitting the target can leave that default
+in use. A pipeline that passes `None` supplies an explicit target.
+An estimator can also request extra scoring arguments. The helper checks
+the values supplied to the training and validation scores separately.
+For example, a pipeline can send a requested comparison to an intermediate
+step's `transform` or the last step's `score`. Both instance requests and
+class declarations can select those inputs. An explicit numeric value
+can replace a default benchmark just as another estimator can.
+With an ordered
+`make_scorer(response_method=...)`, scikit-learn
+looks up each listed method before calling the first available one. A
+later method's availability check can therefore run during scoring.
+A benchmark used exclusively during estimator training is subject to
+the checks for identifiable nested setters described above.
+
+On supported CPython 3.12 and later configurations DWD can check additional
+dynamic benchmarks as scikit-learn applies their candidate parameters. If the
+required monitoring facility is unavailable, a comparison that needs that
+check must satisfy the same advance ownership check. Use a separate frozen
+wrapper for each candidate to preserve independent predictions. Explicitly
+choosing `n_jobs=1` gives scikit-learn its ordinary sequential behavior, so
+an assignment can still replace a predictor retained by another candidate.
+
+A nested search's setup and selection can happen inside an outer fold.
+For a benchmark retained independently by a callback, the application
+coordinates the outer search's own setup before fold dispatch and its
+selection and final refit after fold scoring. The earlier check for writers
+exposed in the original grid rows supplied to callable refit still applies.
+For example, Python 3.11 can evaluate a callback's
+`max_propagation_depth` property while scikit-learn initializes the outer
+callback context. A cached property can keep that value for subsequent
+folds. Keep this initial lookup free of changes to a shared predictor.
+If a worker evaluates the property during a fold, the same ownership rule
+applies as for a fit launched from a task hook.
+The application also coordinates concurrent fits on a single benchmark,
+which can update the benchmark's own fitted attributes such as `cv_results_`.
+
+The helper checks submitted candidates as the search proceeds. Earlier
+candidates may have finished when a later setter is rejected.
+If a previously fitted search raises on a new call, its `cv_results_` can
+still describe the earlier fit.
+The ownership check covers scikit-learn's candidate parameter assignments.
+Application code controls assignments it makes directly inside its own
+clone hooks, fit methods, scorers and callbacks. Scikit-learn performs the
+outer search's final refit after candidate evaluation.
 
 ## Process-parallel fallback
 
@@ -449,7 +750,7 @@ Series for estimators that support both types. For example,
 `pd.Series(list(s.array), dtype=object, index=s.index, name=s.name)` preserves
 the distinction between the integer `9007199254740993` and the same digits as text.
 
-For DWD 2.0.1 or a direct process-parallel `GridSearchCV.fit`, construct an
+For a direct process-parallel `GridSearchCV.fit`, construct an
 owning frame from homogeneous numeric mapped features after all private edits,
 for example `X = pd.DataFrame(mapped, index=row_labels, columns=feature_names, copy=True)`
 with in-memory labels. With either the helper or a direct fit, use that same
@@ -542,8 +843,8 @@ hook omits fields, adds derived values or replaces a field with an equal
 copy, build the selectors from owning storage. Do the same for a search with
 a custom `__reduce__`, `__reduce_ex__` or `__setstate__`.
 
-With DWD 2.0.1, a direct process-parallel fit, or a custom serializer that
-prevents the helper from preserving these values, build the selectors from
+For a direct process-parallel fit or a custom serializer that prevents
+the helper from preserving these values, build the selectors from
 owning storage after making all private edits. For example, for ordinary
 integer positions and numeric labels, use
 `pd.Series(np.array(rows, copy=True), index=pd.Index(np.array(labels, copy=True)))`.
@@ -750,9 +1051,9 @@ or its outer container, a worker can apply a fallback weight and return a
 finite score. This can change which candidate is refitted without a warning,
 even with `error_score='raise'`.
 
-In DWD 2.0.2, an ordinary `GridSearchCV` using joblib's standard
-process backends and serializer gets the caller's values for NumPy fold
-index arrays that DWD copies before dispatch. This includes private edits to a
+With joblib's standard process backends and serializer, an ordinary
+`GridSearchCV` gets the caller's values for NumPy fold index arrays that
+DWD copies before dispatch. This includes private edits to a
 copy-on-write memory map, whether the folds are tuples, two-row arrays or one
 stacked array. In the worker, those indices are plain NumPy arrays.
 
@@ -925,12 +1226,12 @@ Worker threads can use the original records and a thread-safe display method
 that uses the parent's lock. Use serial fitting if an operation must run on
 the calling thread itself.
 
-For direct process-parallel `GridSearchCV.fit` or the published DWD 2.0.1
-fallback, make an owning copy with `np.array(view, copy=True)` of each
-reversed mapped view, each mapped array whose parent-private edits workers
-need, and each contiguous view whose C or Fortran order differs from its
-backing map. Prepare these arrays before building the folds and scorer.
-Even with the DWD 2.0.2 helper, make these copies for affected arrays
+For a direct process-parallel `GridSearchCV.fit`, use `np.array(view, copy=True)`
+to make an owning copy of each reversed mapped view, each mapped array whose
+parent-private edits workers need, and each contiguous view whose C or Fortran
+order differs from its backing map. Prepare these arrays before building the
+folds and scorer.
+Even with the DWD helper, make these copies for affected arrays
 yielded by a custom splitter object, nested in fit parameters, stored in
 extra attributes of a custom fold (such as `fold.weights`), or held by a
 scorer independently of the affected fold indices. The standard process
